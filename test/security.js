@@ -21,7 +21,7 @@ srv.on('exit', () => { exited = true; });
 await new Promise((ok, fail) => { srv.stdout.on('data', () => /running on/.test(log) && ok()); srv.on('exit', c => fail(new Error('server exited ' + c))); });
 
 const { getDb } = await import('../src/db.js');
-const { createApiKey } = await import('../src/auth.js');
+const { createApiKey, makeRoom, dropConnections } = await import('../src/auth.js');
 const { pruneClients } = await import('../src/oauth.js');
 const { signupProblem } = await import('../src/limits.js');
 const db = getDb();
@@ -41,7 +41,7 @@ try {
 
   // 2. Connector: batches and show().
   db.prepare("INSERT INTO user (email, plan) VALUES ('ai@example.com', 'free')").run();
-  const key = createApiKey(db.prepare("SELECT id FROM user WHERE email='ai@example.com'").pluck().get());
+  const key = createApiKey(db.prepare("SELECT * FROM user WHERE email='ai@example.com'").get());
   let id = 0;
   const msg = (method, params) => ({ jsonrpc: '2.0', id: ++id, method, params });
   let r = await post(`/mcp/u/${key}`, JSON.stringify(Array.from({ length: 6 }, () => msg('tools/list', {}))), json);
@@ -60,11 +60,14 @@ try {
   r = await reg({ redirect_uris: ['https://app.example/cb'], client_name: 'Claude' });
   const fresh = (await r.json()).client_id;
   ok(r.status === 201 && !!fresh, 'a normal registration still works');
-  db.prepare("INSERT INTO oauth_client (client_id, info, created_at) VALUES ('old-unused', '{}', datetime('now','-2 days')), ('old-used', '{}', datetime('now','-2 days'))").run();
+  db.prepare("INSERT INTO oauth_client (client_id, info, created_at) VALUES ('old-unused', '{}', datetime('now','-2 days')), ('old-used', '{}', datetime('now','-2 days')), ('old-kept', '{}', datetime('now','-2 days'))").run();
   db.prepare("INSERT INTO oauth_token (token_hash, kind, client_id, user_id, expires_at) VALUES ('h', 'refresh', 'old-used', 1, datetime('now','+1 day'))").run();
+  process.env.KEEP_OAUTH_CLIENTS = 'someone-else, old-kept';
   pruneClients();
+  delete process.env.KEEP_OAUTH_CLIENTS;
   const left = db.prepare('SELECT client_id FROM oauth_client').pluck().all();
   ok(!left.includes('old-unused') && left.includes('old-used') && left.includes(fresh), 'pruning deletes only apps over a day old with no sign-in');
+  ok(left.includes('old-kept'), 'a client in KEEP_OAUTH_CLIENTS is never pruned');
 
   // 4. Onboarding's preview: a signed-in account, 31 new searches in a minute.
   await post('/auth/start', new URLSearchParams({ email: 'pre@example.com' }));
@@ -83,10 +86,29 @@ try {
   let t = await (await get(`/signin?next=${encodeURIComponent('/follow?kind=company&id=acme')}`)).text();
   ok(t.includes('Acme Bio'), 'sign-in page for a company Follow names the company');
 
-  // 6. The visit counter: 300 an hour from one address.
-  const ua = { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0 (Macintosh) Safari/605' };
+  // 6. The visit counter: only from our own pages, and 300 an hour from one address.
+  const ua = { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0 (Macintosh) Safari/605', Origin: BASE };
+  const { Origin, ...noOrigin } = ua;
+  await post('/v', JSON.stringify({ p: '/' }), { ...ua, 'sec-fetch-site': 'cross-site' });
+  await post('/v', JSON.stringify({ p: '/' }), { ...noOrigin });
+  await post('/v', JSON.stringify({ p: '/' }), { ...ua, Origin: 'https://evil.test' });
+  ok(db.prepare('SELECT count(*) FROM page_view').pluck().get() === 0, 'the visit counter ignores posts from another site and scripts with no browser origin');
   for (let i = 0; i < 305; i++) await post('/v', JSON.stringify({ p: '/' }), ua);
   ok(db.prepare('SELECT count(*) FROM page_view').pluck().get() === 300, 'the visit counter stops at 300 an hour from one address');
+
+  // 6b. Behind Cloudflare: the visitor's own address, only when Cloudflare sent the request (here Caddy's X-Forwarded-For says who did).
+  await get('/drugs/cf-test', { headers: { 'X-Forwarded-For': '104.16.0.5', 'CF-Connecting-IP': '198.51.100.77' } });
+  await get('/drugs/cf-test', { headers: { 'X-Forwarded-For': '203.0.113.50', 'CF-Connecting-IP': '198.51.100.78' } });
+  const cfSeen = db.prepare('SELECT ip FROM visitor_day').pluck().all();
+  ok(cfSeen.includes('198.51.100.77') && !cfSeen.includes('104.16.0.5'), 'through Cloudflare, limits count the visitor\'s own address');
+  ok(cfSeen.includes('203.0.113.50') && !cfSeen.includes('198.51.100.78'), 'a faked Cloudflare header from elsewhere is ignored');
+
+  // 6c. Crawlers Cloudflare marks as checked pass the page limit; the same mark from elsewhere does not.
+  const crawl = async (via, mark) => { let stopped = 0; for (let i = 0; i < 62; i++) stopped += (await get(`/drugs/crawl-${i}`, { headers: { 'X-Forwarded-For': via, 'CF-Connecting-IP': via === '104.16.0.9' ? '198.51.100.90' : '', 'X-OL-Verified-Bot': mark, 'User-Agent': 'meta-externalagent/1.1' } })).status === 302 ? 1 : 0; return stopped; };
+  ok(await crawl('104.16.0.9', 'true') === 0, 'a crawler Cloudflare has checked is not stopped by the page limit');
+  ok(await crawl('203.0.113.61', 'true') > 0, 'the same mark sent straight to us is ignored');
+  const home = await (await get('/pricing')).text();
+  ok(/href="\/signin" rel="nofollow"/.test(home), 'crawlers are told not to follow Sign in');
 
   // 7. The Allow page: the return website large under the heading; a warning when an app borrows Claude's or ChatGPT's name.
   const b64 = b => b.toString('base64url');
@@ -149,6 +171,45 @@ try {
   signupProblem('someone@example.com', '');
   ok(seen > 0, 'a normal domain still finds the accounts on it');
   db.prepare = prep;
+
+  // 12. How many AI apps stay connected (21 Nov 2026): Free 1, paid plans 3. An app is one client id; all keys are one app.
+  const apps = uid => db.prepare("SELECT DISTINCT client_id FROM oauth_token WHERE user_id=? AND expires_at > datetime('now') ORDER BY client_id").pluck().all(uid).join(',');
+  const keysOn = uid => db.prepare('SELECT count(*) FROM api_key WHERE user_id=? AND revoked=0').pluck().get(uid);
+  const tok = (uid, client, mins) => db.prepare("INSERT INTO oauth_token (token_hash, kind, client_id, user_id, expires_at, created_at) VALUES (?, 'refresh', ?, ?, datetime('now','+1 day'), datetime('now', ?))")
+    .run(randomBytes(16).toString('hex'), client, uid, `-${mins} minutes`);
+  const mk = (email, plan) => { db.prepare('INSERT INTO user (email, plan) VALUES (?,?)').run(email, plan); return db.prepare('SELECT * FROM user WHERE email=?').get(email); };
+  const fr = mk('apps-free@example.com', 'free'), so = mk('apps-solo@example.com', 'solo'), ty = mk('apps-year@example.com', 'team_year');
+  tok(fr.id, 'a', 30); tok(fr.id, 'b', 20);
+  makeRoom(fr, { client: 'c' });
+  ok(apps(fr.id) === '', 'Free: a new app drops every other app');
+  tok(so.id, 'a', 30); tok(so.id, 'b', 20); tok(so.id, 'c', 10); tok(so.id, 'c', 5);
+  makeRoom(so, { client: 'd' });
+  ok(apps(so.id) === 'b,c', 'Solo: a fourth app keeps the 2 most recent others and drops the oldest');
+  makeRoom(so, { client: 'c' });
+  ok(apps(so.id) === 'b', 'Solo: reconnecting an app replaces only its own tokens');
+  tok(ty.id, 'a', 30);
+  const tkey = createApiKey(ty);
+  ok(apps(ty.id) === 'a' && keysOn(ty.id) === 1, 'Team yearly: a new key keeps the connected app');
+  tok(ty.id, 'b', 0);
+  makeRoom(ty, { client: 'c' });
+  ok(apps(ty.id) === 'b' && keysOn(ty.id) === 1, 'paid: keys count as one app, by when the newest was made ("a" was oldest, so it went)');
+  createApiKey(ty);
+  ok(keysOn(ty.id) === 1 && apps(ty.id) === 'b', 'paid: a new key replaces the old keys, not the apps');
+  ok(!(await post(`/mcp/u/${tkey}`, JSON.stringify(msg('tools/list', {})), json)).ok, 'the replaced key no longer works');
+  tok(fr.id, 'a', 5);
+  createApiKey(fr);
+  ok(apps(fr.id) === '' && keysOn(fr.id) === 1, 'Free: a new key drops the connected app, as before');
+  dropConnections(ty.id);
+  ok(apps(ty.id) === '' && keysOn(ty.id) === 0, 'Disconnect ends every app and key, paid or not');
+  // The Allow page does it: a Solo account approving a fourth app keeps the 2 newest others.
+  tok(so.id, 'a', 30); tok(so.id, 'c', 10);   // now b (20 min), c (10 min), a (30 min, oldest)
+  db.prepare("INSERT INTO oauth_client (client_id, info) VALUES ('d', ?)").run(JSON.stringify({ client_id: 'd', client_name: 'Copilot', redirect_uris: ['https://app.example/cb'] }));
+  const rid = randomBytes(12).toString('hex');
+  db.prepare("INSERT INTO oauth_request (id_hash, client_id, params, expires_at) VALUES (?, 'd', ?, datetime('now','+30 minutes'))")
+    .run(createHash('sha256').update(rid).digest('hex'), JSON.stringify({ redirectUri: 'https://app.example/cb', codeChallenge: 'x', state: 's' }));
+  db.prepare("INSERT INTO session (token_hash, user_id, expires_at) VALUES (?, ?, datetime('now','+1 day'))").run(createHash('sha256').update('solo-sess').digest('hex'), so.id);
+  r = await post('/oauth/consent', new URLSearchParams({ r: rid, allow: '1' }), { Cookie: 'op_session=solo-sess' });
+  ok(r.status === 302 && new URL(r.headers.get('location')).searchParams.get('code') && apps(so.id) === 'b,c', 'Allow on Solo: the new app is let in, the oldest of three others goes');
 } finally {
   srv.kill();
 }

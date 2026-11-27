@@ -308,7 +308,8 @@ document.querySelectorAll('[data-unfollow]').forEach(b => b.addEventListener('cl
   if (VIEW) location.href = APP.home; else location.reload();   // a dashboard landscape page is gone; a checked page stays
 }));
 
-// ---------- Connect your AI (on Home): keys. One AI app at a time: a new key replaces a connected app (src/auth.js). ----------
+// ---------- Connect your AI (on Home): keys. All keys count as one AI app: on Free a new key replaces a connected app, on a
+// paid plan up to 3 apps stay connected (src/auth.js makeRoom). ----------
 if ($('p-mcp')) {
 async function loadKeys() {
   const { keys } = await (await fetch('/api/keys')).json();
@@ -318,7 +319,7 @@ $('keys').addEventListener('click', async e => { const b = e.target.closest('[da
 $('mkkey').onclick = async () => {
   const { key } = await (await fetch('/api/keys', { method: 'POST' })).json();
   document.querySelectorAll('#manual .mcpurl').forEach(c => { c.textContent = c.textContent.replace(/YOUR_KEY|op_\w+_[\w-]+/, key); });
-  $('newkey').innerHTML = `<div class="flash"><b>Key created.</b> It is filled into the steps below. Copy what you need now: it will not be shown again.${APP.connected ? ` It replaces ${esc(APP.connected)}.` : ''}</div>`;
+  $('newkey').innerHTML = `<div class="flash"><b>Key created.</b> It is filled into the steps below. Copy what you need now: it will not be shown again.${APP.connected && !paid ? ` It replaces ${esc(APP.connected)}.` : ''}</div>`;
   loadKeys();
 };
 }

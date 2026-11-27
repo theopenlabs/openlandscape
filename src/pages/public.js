@@ -4,9 +4,10 @@ import { liveMode } from '../billing.js';
 import { BRAND, LOGO, prettyDate, layout, footer, pageHead, orgLd, orgRef, siteUrl } from './shared.js';
 import { eventWords } from './app.js';
 import { icon } from '../../web/icons.js';
+import { appChips } from './connect.js';
+import { LIMITS } from '../auth.js';
 
 const ext = (u, t) => (u ? `<a href="${esc(u)}" target="_blank" rel="noopener">${t}</a>` : t);
-const AGENTS = [['claude', 'Claude'], ['chatgpt', 'ChatGPT'], ['cursor', 'Cursor'], ['gemini', 'Gemini CLI']];
 const nOf = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const SEARCH_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
 
@@ -41,17 +42,18 @@ export function landingPage(L, { user, changes = [], coming = [], showcase = [],
   const asks = ['Map every amylin drug in Phase 2 or later.', 'Which oral GLP-1s read out in the next six months?', 'What is HRS9531?'];
   const short = x => x.short;
   return layout({
-    title: `${BRAND}: every drug in development, with a source for every fact`, user, path: '/',
+    title: `Drug pipeline tracker: every drug in clinical trials | ${BRAND}`, user, path: '/',
     ld: [orgLd(), { '@type': 'WebSite', '@id': `${siteUrl()}/#site`, name: BRAND, url: siteUrl() + '/', publisher: orgRef() }],
-    desc: `Who is developing what, how far each drug has got and what happens next, for any disease. A source for every fact. Free, no payment card needed.`,
+    desc: `Every drug in clinical trials for any disease, target or company: who owns it, its phase and its next readout, each linked to its source. Free to start.`,
     body: `<main class="home">
 <section class="hero wrap">
-  <h1>See every drug in development</h1>
-  <p class="sub">The competitor landscape you build by hand in a spreadsheet, already built, checked against its sources and kept up to date.</p>
+  <h1>The drug pipeline for any disease, target or company</h1>
+  <p class="sub">Every drug in clinical trials, who owns it and what happens next. Each fact linked to its source.</p>
   ${searchForm('q1', 'heart failure')}
 </section>
 
 <section class="wrap shot">
+  <p class="whatis">${icon('landscape', 16)}<span><b>This is a landscape:</b> every drug<span class="wl"> in trials</span> for one disease<span class="wl">, target or company</span>.</span></p>
   ${frame(`<h2 class="fh">Obesity</h2><p class="muted small">${s.checked} of ${s.programs} checked · data updated ${upd}</p>
     <div class="phasebar">${phaseBar(s)}</div>
     <div class="tablebox"><table class="land">${rowsHTML(top, { details: false })}</table></div>`, 'The obesity landscape, live')}
@@ -59,36 +61,40 @@ export function landingPage(L, { user, changes = [], coming = [], showcase = [],
 </section>
 
 <section class="band" id="better"><div class="wrap">
-  <h2 class="big">Better than what you use now</h2>
-  <p class="sub">Every row comes from public registries and regulators, and links to its source. Drugs not yet checked are marked.</p>
-  <div class="cards vs">
-    <div class="card"><span class="ic">${icon('table')}</span><h3>A spreadsheet built by hand</h3><p class="muted">Days to build, stale a month later.</p><div class="us"><b>Updated every day</b></div></div>
-    <div class="card"><span class="ic">${icon('database')}</span><h3>A database priced for big pharma</h3><p class="muted">Tens of thousands a year and a sales call.</p><div class="us"><b>A fraction of the price</b></div></div>
-    <div class="card"><span class="ic">${icon('chat')}</span><h3>Asking an AI chat</h3><p class="muted">Found 44% of obesity drugs in <a href="/docs/bakeoff-obesity">our test</a>.</p><div class="us"><b>All ${s.programs}, with sources</b></div></div>
-  </div>
+  <h2 class="big">How teams track competitor drugs today</h2>
+  <p class="sub">Three common ways, the catch with each, and what you get here instead.</p>
+  <div class="cmpwrap"><table class="cmp cmp3">
+    <thead><tr><td></td><th scope="col">The catch</th><th scope="col" class="us"><span class="logo">${LOGO}${BRAND}</span></th></tr></thead>
+    <tbody>${[
+      ['A spreadsheet built by hand', 'Days of copying from ClinicalTrials.gov, and out of date a month later', 'Built for you and updated every day'],
+      ['Citeline or Cortellis', 'Tens of thousands a year, an annual contract and a sales call first', '$49 a month, cancel any time'],
+      ['Asking ChatGPT or Claude', 'Claude with web search found 41 of 94 obesity drugs in <a href="/docs/bakeoff-obesity">our test</a>', `All ${s.programs} obesity drugs, each with its source`],
+    ].map(([k, them, us]) => `<tr><th scope="row">${k}</th><td><span class="mk">${icon('close', 16)}</span><span>${them}</span></td><td class="us"><span class="mk">${icon('check', 16)}</span><span>${us}</span></td></tr>`).join('')}</tbody>
+  </table></div>
 </div></section>
 
 <section class="band alt" id="follow"><div class="wrap">
-  <h2 class="big">Every change, as it happens</h2>
-  <p class="sub">Follow your areas and see new trials, stage changes, FDA and EMA decisions and SEC filings the day they happen. On Monday, one email with what changed and what is coming.</p>
+  <h2 class="big">Know the day a competitor moves</h2>
+  <p class="sub">Follow a disease, a company or a single drug. New trials, drugs moving to the next phase, FDA and EMA decisions and SEC filings show up the day they happen. Every Monday, one email: what changed last week and what is due next.</p>
   ${frame(`<div class="mfeed">${feedRows(changes, coming.map(c => ({ ...c, soonBy })), year)}</div>`, 'What changed in obesity, and what is coming')}
-  <div class="cta">${user ? '<a class="btn primary" href="/app">Open the app</a>' : '<a class="btn primary" href="/signin">Start free</a>'}</div>
+  <div class="cta">${user ? '<a class="btn primary" href="/app">Open the app</a>' : '<a class="btn primary" href="/signin" rel="nofollow">Start free</a>'}</div>
 </div></section>
 
 <section class="band" id="agents"><div class="wrap split">
   <div>
-    <h2 class="big">Your AI, with checked data</h2>
-    <p class="sub">Ask Claude or ChatGPT about any drug, company or trial. The answers come from our checked list, each with its source.</p>
+    <h2 class="big">Ask Claude or ChatGPT, get answers with sources</h2>
+    <p class="sub">Connect ${BRAND} to Claude, ChatGPT, Copilot, Grok or Cursor. When you ask about a drug, a company or a trial, your AI looks it up in our data instead of guessing, and each answer links to the trial record or regulator behind it.</p>
     <ul class="qs">${asks.map(q => `<li>${esc(q)}</li>`).join('')}</ul>
     <div class="cta"><a class="btn primary" href="/connect">Connect your AI</a></div>
-    <p class="agents">${AGENTS.map(([k, n]) => `<span><img src="/static/icons/${k}.svg" width="16" height="16" alt="">${n}</span>`).join('')}<span class="muted">or any MCP app</span><span class="free">Free includes 25 questions a month.</span></p>
+    ${appChips('homeapps')}
+    <p class="agents">Works in any MCP app · Free: ${LIMITS.free.mcp_calls} lookups a month</p>
   </div>
   ${demo}
 </div></section>
 
 <section class="band" id="start"><div class="wrap">
   <h2 class="big">What do you work on?</h2>
-  <p class="sub">Search any disease, drug, target or company. Or start with one of these.</p>
+  <p class="sub">We call the full list of drugs for one disease, target or company a landscape. Search for yours, or open one of these.</p>
   ${searchForm('q2', 'A disease, drug, target or company')}
   <div class="lcards">${showcase.map(x => { const st = x.L.stats, n = st.next; return `<a class="lcard" href="/landscapes/${x.slug}"><span class="ic">${icon('landscape')}</span><b>${esc(short(x))}</b><span class="muted small">${nOf(st.programs, 'drug', 'drugs')} · ${nOf(st.trials, 'active trial', 'active trials')}</span><span class="phasebar mini"><span class="bar">${st.by_phase.filter(b => b.count).map(b => `<i class="f${b.level}" style="flex:${b.count}"></i>`).join('')}</span></span>${n ? `<span class="muted small nx">Next: ${esc(shortDate(n.date, year))}, ${esc(n.drug)}</span>` : ''}</a>`; }).join('')}</div>
   <p class="alllink"><a href="/landscapes">All landscapes →</a></p>
@@ -96,9 +102,9 @@ export function landingPage(L, { user, changes = [], coming = [], showcase = [],
 
 <section class="band alt closer" id="price"><div class="wrap">
   <h2 class="big">${user ? 'Your landscapes are waiting' : 'Start free today'}</h2>
-  <p class="sub">One landscape in full, for good. No payment card, no time limit.</p>
-  <div class="cta">${user ? '<a class="btn primary" href="/app">Open the app</a>' : '<a class="btn primary" href="/signin">Start free</a>'}<a class="btn" href="/pricing">Compare plans</a></div>
-  <p class="fine">Solo is $49 a month, excl. VAT, when you need every list.</p>
+  <p class="sub">Track one disease, target or company in full, free for good. No payment card, no time limit.</p>
+  <div class="cta">${user ? '<a class="btn primary" href="/app">Open the app</a>' : '<a class="btn primary" href="/signin" rel="nofollow">Start free</a>'}<a class="btn" href="/pricing">Compare plans</a></div>
+  <p class="fine">Solo, $49 a month excl. VAT, opens every disease, target and company, with downloads and alerts.</p>
 </div></section>
 </main>
 ${footer()}
@@ -117,7 +123,7 @@ const R_RANGE = 'M0 46 L10 36.1 L20 42 L30 24.5 L40 36.5 L50 21.7 L60 33.7 L70 1
 export function pricingPage({ user, cancelled, error, flash, feed = { news: [], next: null }, today = '' } = {}) {
   const year = today.slice(0, 4);
   const soon = d => d && today && d.length === 10 && d <= new Date(Date.parse(today) + 7 * 864e5).toISOString().slice(0, 10);
-  const freeCta = !user ? '<a class="btn cta" href="/signin">Start free</a>' : user.plan === 'free' ? '<span class="btn cta" aria-disabled="true">Your plan</span>' : '<a class="btn cta" href="/app">Open the app</a>';
+  const freeCta = !user ? '<a class="btn cta" href="/signin" rel="nofollow">Start free</a>' : user.plan === 'free' ? '<span class="btn cta" aria-disabled="true">Your plan</span>' : '<a class="btn cta" href="/app">Open the app</a>';
   // Choose Solo opens Stripe's payment page; signed out it signs in first, then goes straight there (/billing/solo).
   // The Monthly / Yearly switch swaps the prices and what Choose Solo buys.
   const soloCta = !user ? '<a class="btn cta" href="/billing/solo" data-year="/billing/solo?plan=year">Choose Solo</a>'
@@ -129,10 +135,11 @@ export function pricingPage({ user, cancelled, error, flash, feed = { news: [], 
   const ev = i => `<li><time>${esc(shortDate(i.decision_date || i.date, year))}</time><div><b>${esc(i.drug)}</b> ${esc(eventWords(i).what.replace(/^Approved by the FDA$/, 'approved by the FDA').replace(/^FDA approved a new use$/, 'approved by the FDA for a new use').replace(/^(Recommended|Approved) /, m => m.toLowerCase()))}<span>${esc(i.in)} · ${esc(i.agency)}</span></div></li>`;
   const nx = c => `<li><time>${esc(shortDate(c.date, year))}</time><div><b>${esc(c.drug)}</b> ${esc(milestonePlain(c.what))}${soon(c.date) ? ' <span class="tag soon">soon</span>' : ''}<span>${esc(c.in)} · ${c.kind === 'news' ? 'press release' : 'ClinicalTrials.gov'}</span></div></li>`;
   const faq = [
-    ['What happens when I reach my limit?', 'Everything keeps working. On Free, AI questions come back on the 1st of each month. On Solo, a sixth follow takes the place of one you choose to unfollow; Team will follow 10 each. All prices are in US dollars, before VAT. Where VAT applies, it is added at checkout.'],
-    ['What do I get before paying?', 'No payment card needed, and no time limit. Search anything and see the top 10 of each list, keep one landscape in full for good, see a count of what changed in it, and ask your AI about it. The ready-made landscapes are free to read without an account.'],
+    ['What is a landscape?', 'Every drug in clinical trials for one disease (obesity), one target (GLP-1) or one company (Novo Nordisk): who owns each drug, what phase it is in, its trials and its next date, each linked to its source. It is the competitor table you would otherwise build by hand in a spreadsheet.'],
+    ['What happens when I reach my limit?', 'Everything keeps working. On Free, AI lookups come back on the 1st of each month. On Solo, a sixth follow takes the place of one you choose to unfollow; Team will follow 10 each. All prices are in US dollars, before VAT. Where VAT applies, it is added at checkout.'],
+    ['What do I get before paying?', `No payment card needed, and no time limit. Pick one disease, target or company and see every drug in it, for good. Search anything else and see the 10 drugs furthest along. Get an email when the FDA or EMA decides on a drug in your landscape, and make ${LIMITS.free.mcp_calls} lookups a month from Claude or ChatGPT. The ready-made landscapes, such as obesity, are free to read without an account.`],
     ['Where does the data come from?', 'ClinicalTrials.gov, the EU trials register, FDA, EMA and SEC filings, and company press releases where a registry has not caught up. Every row links to its source.'],
-    ['What does checked mean?', 'Every landscape says how many of its drugs were checked against their sources. Drugs not yet checked are marked. <a href="/how-we-check">How we check</a>'],
+    ['What does checked mean?', 'A checked drug has had its name, owner and phase compared with its own trial records, by a person or by software following written rules. The rest were grouped automatically from the names companies use in the registry, and are marked not checked yet, so you know which rows to double-check. Each landscape says how many of its drugs are checked. <a href="/how-we-check">How we check</a>'],
     ['When is Team ready?', 'Soon. Join the waitlist to be among the first teams in.'],
     ['Can I cancel?', 'Cancel any time from Settings.'],
     ['Is it open source?', 'The code is. The checked data is what the subscription pays for.'],
@@ -141,22 +148,22 @@ export function pricingPage({ user, cancelled, error, flash, feed = { news: [], 
     ? `<div class="waitlist" data-email="${esc(user.email)}"><button class="btn cta" type="button" data-join>Join the waitlist</button></div>`
     : `<form class="waitlist" novalidate><button class="btn cta" type="button" data-open>Join the waitlist</button></form>`;
   return layout({
-    title: `Pricing | ${BRAND}`, user, active: 'pricing', path: '/pricing',
+    title: `Pricing: free drug pipeline tracker, $49 a month | ${BRAND}`, user, active: 'pricing', path: '/pricing',
     ld: [{ '@type': 'SoftwareApplication', name: BRAND, url: siteUrl() + '/', applicationCategory: 'BusinessApplication', operatingSystem: 'Web', publisher: orgRef(),
       offers: [{ '@type': 'Offer', name: 'Free', price: 0, priceCurrency: 'USD' },
         { '@type': 'Offer', name: 'Solo', price: 49, priceCurrency: 'USD', priceSpecification: { '@type': 'UnitPriceSpecification', price: 49, priceCurrency: 'USD', billingDuration: 'P1M', valueAddedTaxIncluded: false } }] }],
-    desc: 'Free to start: no payment card needed, no time limit. Solo $49 a month, excl. VAT: every list in full, follow 5 of any landscape, company or drug, every change as it happens.',
+    desc: 'Free: one disease, target or company in full, no card, no time limit. Solo, $49 a month: every drug pipeline, and alerts the day anything changes.',
     body: `<main class="wrap pricing">
 ${!liveMode() ? `<div class="flash"><b>Test mode.</b> Payments use Stripe's test mode while we set up. Use card 4242 4242 4242 4242, any future date, any CVC. No real money moves.</div>` : ''}
 ${cancelled ? '<div class="flash">Checkout cancelled. Nothing was charged.</div>' : ''}
 ${error ? `<div class="flash error">${esc(error)}</div>` : ''}${flash ? `<div class="flash">${esc(flash)}</div>` : ''}
-${(() => { const n = feed.news.length + (feed.next ? 1 : 0); return `<div class="ptop${n >= 2 ? '' : ' solo1'}"><div><h1>Every move in your field, as it happens.</h1><p class="sub">Every drug in your areas, checked against its source. Free to start, no payment card needed.</p></div>
+${(() => { const n = feed.news.length + (feed.next ? 1 : 0); return `<div class="ptop${n >= 2 ? '' : ' solo1'}"><div><h1>Free to start. $49 a month for everything.</h1><p class="sub">A landscape is every drug in clinical trials for one disease, target or company: who owns it, its phase and its next date. Free keeps one in full. Solo opens them all and tells you the day anything changes.</p></div>
 ${n >= 2 ? `<ol class="pfeed">${feed.news.map(ev).join('')}${feed.next ? nx(feed.next) : ''}</ol>` : ''}</div>`; })()}
 <div class="bswitch" role="radiogroup" aria-label="How often to pay"><button type="button" role="radio" aria-checked="true" data-bill-to="month">Monthly</button><button type="button" role="radio" aria-checked="false" data-bill-to="year">Yearly (2 months free)</button></div>
 <div class="pplans">
-${plan('', R_FREE, 'Free', ['$0'], ['No payment card needed, no time limit'], ['Search anything, top 10 of each list', 'One landscape in full, for good', 'A count of what changed in it', 'Ask your AI about it, 25 questions a month'], freeCta)}
-${plan(' solo', R_SOLO, 'Solo', ['$49<small>a month</small>', '$490<small>a year</small>'], ['For one person · excl. VAT', 'For one person · $40.83 a month · excl. VAT'], ['Every list in full, with downloads', 'Follow 5: any landscape, company or drug', 'Every change, as it happens', 'The Monday email', 'Ask your AI, 300 questions a day'], soloCta)}
-${plan('', R_TEAM, 'Team<span class="soonlbl">coming soon</span>', ['$149<small>per person</small>', '$1,490<small>per person</small>'], ['A month, for 3 to 10 people · excl. VAT', 'A year, for 3 to 10 people · excl. VAT'], ['Follow 10 per person', 'One shared list for the whole team', 'Everyone sees the same changes', 'The Monday email for each person', 'Everything in Solo, for each person', 'One invoice, people added any time'], team)}
+${plan('', R_FREE, 'Free', ['$0'], ['No payment card needed, no time limit'], ['One disease, target or company in full: every drug in it, for good', 'Search anything else: the 10 drugs furthest along', 'An email when the FDA or EMA decides on one of its drugs', `${LIMITS.free.mcp_calls} lookups a month from Claude or ChatGPT`], freeCta)}
+${plan(' solo', R_SOLO, 'Solo', ['$49<small>a month</small>', '$490<small>a year</small>'], ['For one person · excl. VAT', 'For one person · $40.83 a month · excl. VAT'], ['Every disease, target and company in full, with downloads that open in Excel', 'Follow 5 diseases, targets, companies or drugs', 'New trials, phase moves and FDA and EMA decisions the day they happen', 'A Monday email: what changed last week, what is due next', 'Ask Claude or ChatGPT 300 questions a day, with up to 3 AI apps connected at once'], soloCta)}
+${plan('', R_TEAM, 'Team<span class="soonlbl">coming soon</span>', ['$149<small>per person</small>', '$1,490<small>per person</small>'], ['A month, for 3 to 10 people · excl. VAT', 'A year, for 3 to 10 people · excl. VAT'], ['Follow 10 per person', 'One shared list of what the team follows', 'Everyone sees the same changes', 'The Monday email for each person', 'Everything in Solo, for each person', 'One invoice, people added any time'], team)}
 </div>
 <div class="pco"><div class="pco-row">${ridge(R_RANGE, ' range')}<div><h2>Bigger than a team?</h2><p>More than 10 people, landscapes built for you, or terms and invoicing that fit your company.</p></div><a class="btn" href="/talk">Talk to us</a></div></div>
 <div class="pqs"><h2>Questions</h2><div class="faq">${faq.map(([q, a], i) => `<details${i ? '' : ' open'}><summary>${esc(q)}</summary><p>${a}</p></details>`).join('')}</div></div>
@@ -341,4 +348,96 @@ ${state === 'done' || state === 'back' ? `<span class="okmark">${icon('check', 2
 <p class="lede">${p}</p>
 ${foot}
 </div></main>${footer()}` });
+}
+
+// ---------- /alternatives (step 20, 18 Nov 2026) ----------
+// For people who search the big pipeline databases by name (citeline 1,600 a month, evaluate pharma 1,000, cortellis 720,
+// biomedtracker 590). Built from the landing page's parts: the live obesity rows in a frame,
+// and the pricing page's filled column, and headings in the words people search. Honest by rule: about the others, only what they say publicly (annual contract,
+// price on request, what each product is for); no logos. checked: drugs checked by hand (program WHERE curated=1).
+const ALT_ROWS = [   // [what, us, them]; true = yes, false = no
+  ['Price', '$0 to start, $49 a month', 'Price on request'],
+  ['Free plan', true, false],
+  ['Contract', 'Monthly, cancel any time', 'Annual contract'],
+  ['Getting started', 'Sign up with your email, today', 'A sales call first'],
+  ['Every drug in development, by disease, target or company', true, true],
+  ['Trials, readouts and FDA and EMA decisions', true, true],
+  ['Where the data comes from', 'Public registries, a link on every row', 'Public sources plus their own research'],
+  ['Open source', true, false],
+  ['Sales forecasts, deal values and analyst notes', false, true],
+];
+// What each product is for, in its maker's own terms, and how much of it we cover.
+const ALT_MAP = [
+  ['Pharmaprojects', 'Citeline', 'Drug pipelines', 'yes', 'Every drug in active trials for a disease, target or company, with its owner and stage.'],
+  ['Trialtrove', 'Citeline', 'Clinical trials', 'yes', 'The trials behind each drug, from ClinicalTrials.gov and the EU register.'],
+  ['Biomedtracker', 'Citeline', 'Catalysts and approval odds', 'part', 'The next readouts and FDA and EMA dates on every list, and an email when they change. No approval odds.'],
+  ['Cortellis', 'Clarivate', 'Pipelines, deals and regulatory', 'part', 'Pipelines, trials and regulator decisions in one place. No deal values.'],
+];
+const COVER = { yes: 'Covered', part: 'Partly' };
+
+export function alternativesPage(L, { user, side = '', checked = 0 } = {}) {
+  const s = L.stats, upd = prettyDate(L.data.trials);
+  const h1 = 'A free alternative to Citeline and Evaluate';
+  const desc = 'Every drug in development by disease, target or company, from public registries with a source on every row. Free to start, $49 a month. No sales call.';
+  const start = user ? '<a class="btn primary" href="/app">Open the app</a>' : '<a class="btn primary" href="/signin" rel="nofollow">Start free</a>';
+  const picked = [];
+  for (const lv of [5, 4, 3, 3, 2]) { const p = L.programs.find(x => x.curated && x.phase.level === lv && !picked.includes(x)); if (p) picked.push(p); }
+  const top = picked.length === 5 ? L.programs.filter(p => picked.includes(p)) : L.programs.slice(0, 5);
+  const cell = v => (v === true ? `<span class="yes">${icon('check', 18)}<span class="sr">Yes</span></span>` : v === false ? '<span class="no" aria-label="No">—</span>' : esc(v));
+  const faq = [
+    ['Is there a free alternative to Citeline?', `Yes. ${BRAND} lists every drug in development for a disease, target or company, read from public registries every day, with a source on every row. Free shows the top 10 of any list and one landscape in full, with no payment card. Solo is $49 a month for every list in full, downloads and alerts.`],
+    ['How much do Citeline and Evaluate Pharma cost?', `Neither shows a price: both are sold on annual contracts, with the price on request. ${BRAND} is free to start and $49 a month before VAT, and you can cancel any time.`],
+    [`Is ${BRAND} as complete as Citeline?`, `For drugs in clinical trials, it reads the public registries and regulators every day. It does not have sales forecasts, deal values, analyst notes, or preclinical drugs that are not yet in a registry. ${checked} drugs are checked by hand; the rest are grouped automatically from registry names and marked "not checked yet".`],
+    ['Where does the data come from?', 'ClinicalTrials.gov, the EU Clinical Trials register, FDA, EMA and SEC filings, and company press releases where a registry has not caught up. Every row links to the record it came from.'],
+    ['Can I export to Excel?', 'Yes, on Solo. Every list downloads as a CSV file that opens in Excel.'],
+    ['Can I use it from ChatGPT or Claude?', `Yes. Add the ${BRAND} connector and ask about any drug, company or trial; answers come with their sources. Free includes ${LIMITS.free.mcp_calls} lookups a month.`],
+    ['Who uses it?', 'Business development and competitive intelligence people at small and mid-size biotechs, consultants who build landscapes for clients, and investors. If you need forecasts or deal values, the big databases are still the right tool.'],
+  ];
+  return layout({
+    title: `${h1} | ${BRAND}`, user, side, path: '/alternatives', desc,
+    ld: [{ '@type': 'WebPage', name: h1, url: siteUrl() + '/alternatives', description: desc, dateModified: '2026-11-18', publisher: orgRef() },
+      { '@type': 'FAQPage', url: siteUrl() + '/alternatives', mainEntity: faq.map(([q, a]) => ({ '@type': 'Question', name: q, acceptedAnswer: { '@type': 'Answer', text: a } })) }],
+    body: `<main class="home alts">
+<section class="hero wrap">
+  <h1>${h1}</h1>
+  <p class="sub">Every drug in development for any disease, target or company: who owns it, how far it has got and what happens next. Free to start, $49 a month for everything. No sales call.</p>
+  <div class="cta">${start}<a class="btn" href="/landscapes/obesity">See an example: obesity</a></div>
+  <ul class="proof"><li>${icon('check', 16)}A source on every row</li><li>${icon('check', 16)}Updated every day</li><li>${icon('check', 16)}No payment card</li></ul>
+</section>
+
+<section class="wrap shot">
+  ${frame(`<h2 class="fh">Obesity</h2><p class="muted small">${s.checked} of ${s.programs} checked · data updated ${upd}</p>
+    <div class="phasebar">${phaseBar(s)}</div>
+    <div class="tablebox"><table class="land">${rowsHTML(top, { details: false })}</table></div>`, 'The obesity landscape, live')}
+  <p class="openlink"><a href="/landscapes/obesity">Open all ${s.programs} obesity drugs. Free, <span class="nowrap">no sign-up&nbsp;→</span></a></p>
+</section>
+
+<section class="band alt" id="compare"><div class="wrap">
+  <h2 class="big">${BRAND} vs Citeline, Evaluate and Cortellis</h2>
+  <p class="sub">Every drug in development and its trials, without the annual contract or the sales call. For sales forecasts and deal values, the big databases are still the right tool.</p>
+  <div class="cmpwrap"><table class="cmp">
+    <thead><tr><td></td><th scope="col" class="us">${BRAND}</th><th scope="col">Citeline, Evaluate, Cortellis</th></tr></thead>
+    <tbody>${ALT_ROWS.map(([k, us, them]) => `<tr><th scope="row">${esc(k)}</th><td class="us">${cell(us)}</td><td>${cell(them)}</td></tr>`).join('')}</tbody>
+  </table></div>
+</div></section>
+
+<section class="band" id="map"><div class="wrap">
+  <h2 class="big">An alternative to Pharmaprojects, Trialtrove, Biomedtracker and Cortellis</h2>
+  <p class="sub">What each is for, and what you get in ${BRAND} instead.</p>
+  <ul class="altmap">${ALT_MAP.map(([n, by, what, c, us]) => `<li><div class="am-n"><b>${esc(n)}</b><span class="muted">${esc(by)} · ${esc(what)}</span></div><span class="cov ${c}">${COVER[c]}</span><p>${esc(us)}</p></li>`).join('')}</ul>
+</div></section>
+
+<section class="band alt" id="faq"><div class="wrap">
+  <h2 class="big">Questions about switching from Citeline</h2>
+  <div class="faq">${faq.map(([q, a], i) => `<details${i ? '' : ' open'}><summary>${esc(q)}</summary><p>${esc(a)}</p></details>`).join('')}</div>
+</div></section>
+
+<section class="band closer" id="try"><div class="wrap">
+  <h2 class="big">Build your competitive landscape, free</h2>
+  <p class="sub">Search any disease, drug, target or company. One landscape in full is free, for good.</p>
+  ${searchForm('q1', 'heart failure')}
+  <p class="openlink"><a href="/landscapes/obesity">Or see an example: obesity →</a></p>
+</div></section>
+</main>${side ? '' : footer()}`,
+  });
 }

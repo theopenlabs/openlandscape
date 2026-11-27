@@ -29,8 +29,14 @@ apt-get update && apt-get install -y nodejs caddy
 node --version | grep -q '^v22\.' || { echo "Expected Node 22, got $(node --version)"; exit 1; }
 # SSH: keys only, no passwords
 echo 'PasswordAuthentication no' > /etc/ssh/sshd_config.d/00-keys-only.conf && systemctl reload ssh
-# Firewall: only SSH and web
-ufw allow OpenSSH && ufw allow 80 && ufw allow 443 && ufw --force enable
+# Firewall: SSH from anywhere; web only from Cloudflare, which sits in front of the site since 21 Nov 2026 (anyone going straight
+# to this server's address would skip its bot protection). Cloudflare's list: cloudflare.com/ips-v4 and /ips-v6, the same as in
+# src/limits.js. If Cloudflare is ever turned off (grey cloud), open web to everyone again: ufw allow 80 && ufw allow 443
+ufw allow OpenSSH
+for r in 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32; do
+  ufw allow proto tcp from "$r" to any port 80,443 comment cloudflare
+done
+ufw --force enable
 # App user and code (copy the repo to /opt/openpipeline first as root, e.g. git clone)
 id openpipeline || useradd --system --create-home --shell /bin/bash openpipeline
 cd /opt/openpipeline

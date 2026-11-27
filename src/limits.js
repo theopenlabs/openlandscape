@@ -9,7 +9,7 @@
 //    checked by their address, are let through; so are OpenAI's, Perplexity's and Anthropic's crawlers whose address is in
 //    their company's published list, up to 2,000 pages an hour each.
 // 3. New accounts: 5 a day per computer; "name+tag@" and Gmail's dots count as one address; throwaway domains are refused.
-import { isIPv6, BlockList } from 'node:net';
+import { isIP, isIPv6, BlockList } from 'node:net';
 import { reverse, lookup } from 'node:dns/promises';
 import { getDb } from './db.js';
 import { isPaid, logUsage, usageCount, dayStart } from './auth.js';
@@ -95,6 +95,18 @@ export function useDrugs(user, ids) {
 
 // ---------- 2. public pages, signed out ----------
 export const PAGES = { hour: 60, day: 200 };
+// Behind Cloudflare, a request reaches us from Cloudflare's address and the visitor's own is in CF-Connecting-IP. That header is
+// believed only when `peer` (who sent us the request) is Cloudflare: anyone else could write it. Cloudflare's list, 21 Nov 2026:
+// cloudflare.com/ips-v4 and /ips-v6 (it rarely changes; a missing range would make those visitors look like Cloudflare).
+const CLOUDFLARE = new BlockList();
+for (const r of ['173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20',
+  '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22']) CLOUDFLARE.addSubnet(r.split('/')[0], +r.split('/')[1], 'ipv4');
+for (const r of ['2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32']) CLOUDFLARE.addSubnet(r.split('/')[0], +r.split('/')[1], 'ipv6');
+export const fromCloudflare = peer => { const p = String(peer || '').replace(/^::ffff:(?=\d+\.)/, ''); return !!isIP(p) && CLOUDFLARE.check(p, isIPv6(p) ? 'ipv6' : 'ipv4'); };
+export function visitorIp(peer, cfHeader) {
+  const v = String(cfHeader || '').trim();
+  return fromCloudflare(peer) && isIP(v) ? v : peer;
+}
 // One computer: an IPv4 address, or the /64 block of an IPv6 address (one home or office gets a whole block).
 export function ipKey(ip) {
   ip = String(ip || '').replace(/^::ffff:(?=\d+\.)/, '');
@@ -158,6 +170,23 @@ async function listFor(url) {
     aiLists.set(url, c);
   }
   return c.block || c.loading;   // a stale list answers at once while the new one loads
+}
+// Crawlers Cloudflare has checked are genuine (its "verified bots": Meta, Apple, DuckDuckGo and others, since 21 Nov 2026).
+// A rule in Cloudflare (Rules, Transform Rules, on every request) sets X-OL-Verified-Bot to "true" or "false", overwriting
+// whatever the request carried; server.js believes it only when the request came from Cloudflare. Each crawler (by the name it
+// gives) at most AI_PAGES_AN_HOUR, then the normal limit applies.
+const verifiedHourly = new Map();   // user agent -> { hr, n }
+export function isVerifiedCrawler(mark, ua, now = new Date()) {
+  if (mark !== 'true' || !ua) return false;
+  const hr = now.toISOString().slice(0, 13), key = String(ua).slice(0, 200);
+  let h = verifiedHourly.get(key);
+  if (!h || h.hr !== hr) {
+    if (verifiedHourly.size > 1000) for (const [k, v] of verifiedHourly) if (v.hr !== hr) verifiedHourly.delete(k);
+    h = { hr, n: 0 }; verifiedHourly.set(key, h);
+  }
+  if (h.n >= AI_PAGES_AN_HOUR) return false;
+  h.n++;
+  return true;
 }
 const aiHourly = new Map();   // crawler name -> { hr, n }
 // True when `ua` names an AI crawler, `ip` is in its company's list, and the crawler is under AI_PAGES_AN_HOUR (the page is counted).

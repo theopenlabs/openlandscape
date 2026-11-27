@@ -1,8 +1,8 @@
 // Drug, company and target pages (specs 15, 23 part 5, 24). Each has the one Follow button:
 // a drug or a company is followed on its own, a target as a landscape. Data: src/query.js and src/entityquery.js. Script: web/entity.js.
-import { esc, rowsHTML, explainHTML, landscapeBody, shortDate, milestonePlain, stagePlain, meter, drugName, sourcesRow, cleanAliases } from '../../web/table.js';
+import { esc, rowsHTML, explainHTML, landscapeBody, shortDate, milestonePlain, stagePlain, meter, drugName, drugPath, sourcesRow, cleanAliases, companyShort } from '../../web/table.js';
 import { icon } from '../../web/icons.js';
-import { BRAND, prettyDate, layout, footer, pageHead, orgRef, siteUrl } from './shared.js';
+import { BRAND, prettyDate, layout, footer, pageHead, orgRef, siteUrl, searchTitle, yearOf } from './shared.js';
 import { nextOf } from '../entityquery.js';
 import { eventWords } from './app.js';
 import { today } from '../query.js';
@@ -15,7 +15,7 @@ const STATUS_PLAIN = { RECRUITING: 'Recruiting', NOT_YET_RECRUITING: 'Not yet re
   COMPLETED: 'Completed', TERMINATED: 'Terminated', SUSPENDED: 'Suspended', WITHDRAWN: 'Withdrawn', UNKNOWN: 'Unknown' };
 // Not checked by a person yet: the list's small grey words, with what that means on hover (landscape pass, 12 Nov).
 const uncheckedTag = tip => ` <span class="word uc" tabindex="0" data-tip="${esc(tip)}">not checked</span>`;
-export const drugHref = id => `/drugs/${encodeURIComponent(id)}`;
+export const drugHref = drugPath;
 export const companyHref = id => `/companies/${encodeURIComponent(id)}`;
 const targetLinks = ts => ts.map(t => `<a href="/targets/${t.id}">${esc(t.name)}</a>`).join(' · ');
 const nOf = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -45,7 +45,7 @@ function followBtn({ kind = null, id = '', q = '', name, user, paid, following }
     <button class="mi" type="button" data-unfollow="${following.id}"><span>Unfollow</span><span class="d">Stops the changes and the email for ${esc(name)}</span></button></div></div>`
     : `<a class="btn sm" href="${esc(following.href)}">${icon('check', 16)}Your landscape</a>`;
   if (user && !paid) return `<button class="btn sm" type="button" data-solo data-follow="${go}" data-name="${esc(drugName(name))}">${icon('plus', 16)}Follow</button>${gives}`;
-  return `<a class="btn sm" href="${go}" data-signin>${icon('plus', 16)}Follow</a>${gives}`;
+  return `<a class="btn sm" href="${go}" rel="nofollow" data-signin>${icon('plus', 16)}Follow</a>${gives}`;
 }
 // A Follow press that did not go through (src/server.js `entityNotice`): web/entity.js opens the box that says why (screen 6).
 // On Solo the follows are used up (the box swaps one out); on Free it is the Follow box with Solo and Free side by side.
@@ -68,9 +68,24 @@ const feed = (rows, max, label) => rows.length ? `<ul class="feed efeed"${max &&
 // ---------- drug page ----------
 // Header (name, owners and codes, the Follow button), the plain sentence, four facts, what it is, what is coming and what
 // changed, then every trial once with its number in each registry (15 part 5).
+// Google result wording (26 Nov): "Ivonescimab (Akeso, Summit Therapeutics): 80 trials, next readouts", the owners shortened to
+// the first one, then left out, while the title is over 60 characters. Without an active trial or a next date it stays
+// "Name: trials and milestones".
+const ownersOf = d => (d.companies.length ? d.companies.map(c => c.name) : String(d.company || '').split(' · ').filter(Boolean)).map(companyShort);
+const drugTitle = (d, nx) => {
+  const nm = drugName(d.name), os = ownersOf(d);
+  if (!d.active_trials || !nx) return searchTitle(`${nm}: trials and milestones`);
+  const tail = `: ${n2(d.active_trials, 'trial', 'trials')}, next readouts`;
+  const fits = [os.join(', '), os[0]].filter(Boolean).map(o => `${nm} (${o})${tail}`).find(t => t.length <= 60);
+  return searchTitle(fits || `${nm}${tail}`); };
+// "approved in China", "filed for approval in the US", "in Phase 3".
+const stageWords = label => { const [st, where] = stagePlain(label); return /^Phase/.test(st) ? `in ${st}` : `${st.toLowerCase()} ${where}`.trim(); };
+// A description names the first three drugs of the page's list (the furthest along): ", including A, B, C".
+const namesOf = progs => (progs?.length ? `, including ${progs.slice(0, 3).map(p => drugName(p.drug)).join(', ')}` : '');
+const n2 = (k, one, many) => `${(k || 0).toLocaleString('en-US')} ${k === 1 ? one : many}`;
 export function drugPage(d, { tested = d.tested_for, related = null, user, paid = false, following = null, notice = null, trials = d.trials, euStage = null, inLandscapes = [], side = '', signin = null } = {}) {
   const ex = explainHTML(d.explain, { mechConfirmed: d.mechanism_confirmed });
-  const owners = d.companies.length ? d.companies.map(c => `<a href="${companyHref(c.id)}">${esc(c.name)}</a>`).join(' · ') : d.company ? `<a href="${companyHref(d.company)}">${esc(d.company)}</a>` : '';
+  const owners = d.companies.length ? d.companies.map(c => `<a href="${companyHref(c.id)}">${esc(c.name)}</a>`).join(' · ') : d.company && !d.company.includes(' · ') ? `<a href="${companyHref(d.company)}">${esc(d.company)}</a>` : esc(d.company || '');   // a shared drug's "A · B" has no page of its own
   const names = cleanAliases(d.name, d.aliases);   // without repeats or the registry's leftovers (web/table.js)
   const codes = names.filter(a => a.confirmed && /\d/.test(a.name)).slice(0, 2).map(a => `<span class="mono">${esc(a.name)}</span>`);
   const nx = nextOf(d), yr = year(d.data.trials);
@@ -112,11 +127,12 @@ export function drugPage(d, { tested = d.tested_for, related = null, user, paid 
 <td class="tc">${esc(t.primary_completion_label || 'not given')}</td>
 <td class="tw" title="${esc(t.title || '')}">${esc(t.title || '')}</td></tr>`).join('');
   return layout({
-    title: `${drugName(d.name)}: trials, stage and next milestones | ${BRAND}`, user, side, noindex: !d.curated, path: `/drugs/${encodeURIComponent(d.id)}`,
+    title: drugTitle(d, nx), user, side, noindex: !d.curated, path: drugHref(d.id),
     image: `/img/og/drugs/${encodeURIComponent(d.id)}.png`,
     ld: [{ '@type': 'Drug', name: drugName(d.name), url: siteUrl() + drugHref(d.id), ...(names.length ? { alternateName: names.map(a => a.name).slice(0, 20) } : {}),
       ...(d.company ? { manufacturer: { '@type': 'Organization', name: d.company } } : {}), subjectOf: { '@type': 'WebPage', url: siteUrl() + drugHref(d.id), publisher: orgRef() } }],
-    desc: `${drugName(d.name)}${d.company ? ` (${d.company})` : ''}: ${d.stage.label}, ${d.active_trials} active trials, next milestones and every source.`,
+    desc: /^No active/.test(d.stage.label || '') ? `${drugName(d.name)}${d.company ? ` (${d.company})` : ''}: ${d.stage.label}, ${n2(d.active_trials, 'active trial', 'active trials')}. Each trial linked to its source.`
+      : `${drugName(d.name)}${ownersOf(d).length ? `, from ${ownersOf(d).join(' and ').replace(/ and (?=.* and )/g, ', ')}` : ''}: ${stageWords(d.stage.label)}, ${n2(d.active_trials, 'active trial', 'active trials')}. ${nx ? `Next: ${milestonePlain(nx.what)}, ${shortDate(nx.date)}. Each` : 'Next milestones, each'} with its source.`,
     body: `<main class="wrap ent ds">
 ${inLandscapes.length ? `<div class="crumbs">In: ${inLandscapes.map(l => `<a href="/landscapes/${l.slug}">${esc(l.title)}</a>`).join(', ')}</div>` : ''}
 ${pageHead(`${esc(drugName(d.name))}${d.curated ? '' : uncheckedTag('Grouped automatically from the names sponsors use in ClinicalTrials.gov and not checked yet, so names, owner and how it works may be incomplete.')}`, [owners, ...codes].filter(Boolean).join(' · '), followBtn({ kind: 'drug', id: d.id, name: d.name, user, paid, following }))}
@@ -181,9 +197,9 @@ export function companyPage(c, { user, paid = false, following = null, notice = 
     sourcesRow([['ClinicalTrials.gov', prettyDate(c.data.trials)], ...(c.cik ? [['SEC filings']] : [])], `Industry-sponsored drug trials since 2021${logo?.source === 'Logo.dev' ? ' · <a class="credit" href="https://logo.dev">Logos provided by Logo.dev</a>' : ''}`),
   ].filter(Boolean);
   return layout({
-    title: `${c.name}: drug pipeline and trials | ${BRAND}`, user, side, noindex: !c.curated, path: `/companies/${encodeURIComponent(c.id)}`,
+    title: searchTitle(`${c.name} pipeline ${yearOf(c.data?.trials)}: ${n2(c.drugs_total, 'drug', 'drugs')}, ${n2(c.trials.active, 'active trial', 'active trials')}`), user, side, noindex: !c.curated && (c.covered || !c.programs_total), path: `/companies/${encodeURIComponent(c.id)}`,
     ld: [{ '@type': 'WebPage', name: `${c.name}: drug pipeline and trials`, url: siteUrl() + companyHref(c.id), publisher: orgRef(), about: { '@type': 'Organization', name: c.name } }],
-    desc: `${c.name}: ${c.drugs_total} drugs, ${c.trials.active} active industry trials, each linked to its source.`,
+    desc: `${c.name}: ${n2(c.drugs_total, 'drug', 'drugs')}, ${n2(c.trials.active, 'active industry trial', 'active industry trials')}${namesOf(progs)}. Each linked to its source.`,
     body: `<main class="wrap ent ds">
 <div class="crumbs"><a href="/landscapes">Landscapes</a> / Companies</div>
 ${pageHead(`${esc(c.name)}${c.curated ? '' : uncheckedTag('A sponsor name as written in ClinicalTrials.gov. We have not researched this company yet.')}`, sub, followBtn({ kind: 'company', id: c.id, name: c.name, user, paid, following }),
@@ -203,14 +219,23 @@ ${section('info', 'About', '', `<dl class="rows about">${about.map(([k, v]) => `
 }
 
 // ---------- target page ----------
+// The drug-class words people search with, for targets where nearly every drug is of that class (step 20, checked against
+// each page's list on 18 Nov 2026). A class that fits most but not all says "and other". Other targets: "<target> drugs".
+export const TARGET_WORDS = {
+  kras: 'KRAS inhibitors and other KRAS drugs', 'kras-g12c': 'KRAS G12C inhibitors', 'cdk4-6': 'CDK4/6 inhibitors', tl1a: 'TL1A antibodies',
+  trop2: 'TROP2 ADCs and other TROP2 drugs', amylin: 'Amylin analogs and agonists', 'glp-1': 'GLP-1 agonists and other GLP-1 drugs',
+  btk: 'BTK inhibitors and degraders', parp: 'PARP inhibitors', jak: 'JAK inhibitors', 'bcl-2': 'BCL-2 inhibitors', pcsk9: 'PCSK9 inhibitors',
+  'il-17a': 'IL-17A inhibitors', sglt2: 'SGLT2 inhibitors',
+};
 // A target is a landscape: the title with "Follow landscape", one plain line on what the target is, the facts line, the next
 // milestone, then the same filter row and table as every landscape (15 part 4, 23 part 4).
 export function targetPage(t, { user, paid = false, following = null, line = null, side = '', signin = null, after = '', top = '' } = {}) {
   const L = t.landscape, s = L.stats;
   const desc = `${nOf(s.programs, 'drug acts', 'drugs act')} on ${esc(t.name)}, in ${nOf(s.trials, 'active trial', 'active trials')} · Any stage · updated ${prettyDate(L.data.trials)}`;
   return layout({
-    title: `${t.name} drugs: pipeline by stage | ${BRAND}`, user, side, active: 'land',
-    desc: `${s.programs} drugs acting on ${t.name}, by stage, with next milestones and sources.`,
+    title: searchTitle(`${TARGET_WORDS[String(t.id).toLowerCase()] || `${t.name} drugs`} ${yearOf(L.data.trials)}: ${s.programs.toLocaleString('en-US')} in development`), user, side, active: 'land',
+    path: `/targets/${encodeURIComponent(String(t.id).toLowerCase())}`,
+    desc: `${nOf(s.programs, 'drug', 'drugs')} acting on ${t.name}${namesOf(L.programs)}, by stage. Next milestones, each linked to its source.`,
     body: `<main class="wrap ent ds">
 <div class="crumbs"><a href="/landscapes">Landscapes</a> / Targets</div>
 ${pageHead(esc(t.name), desc, followBtn({ q: L.area, name: t.name, user, paid, following }), '', line ? esc(line.text) : '')}

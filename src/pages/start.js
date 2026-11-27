@@ -8,7 +8,7 @@ import { icon } from '../../web/icons.js';
 import { heading } from '../suggest.js';
 import { BRAND, layout, LOGO } from './shared.js';
 import { APP_HOME } from './frame.js';
-import { aiSteps, askRowHTML, setupPromptPre, appIcon, APPS, MCP_SETUP_SCRIPT } from './connect.js';
+import { aiSteps, askRowHTML, setupPromptPre, appChips, MCP_SETUP_SCRIPT } from './connect.js';
 
 // The onboarding's own address. Not "/start": that is the landing page's search.
 export const WELCOME_PATH = '/app/welcome';
@@ -84,7 +84,7 @@ export function startPage({ user, step = 1, pick = null, landscape = null, origi
   ${plans}
   <p class="obback"><a href="${from ? esc(from.href) : APP_HOME}">Skip for now</a></p>`;
   } else {
-    const apps = `<div class="appchips obapps">${APPS.map(([k, n]) => `<span>${appIcon(k)}${n}</span>`).join('')}<span class="muted">any other</span></div>`;
+    const apps = appChips('obapps');
     const go = `<a class="btn primary obgo" href="${home}">Go to Home</a>`;
     body = `
   <p class="obstep">Step 2 of 2</p>

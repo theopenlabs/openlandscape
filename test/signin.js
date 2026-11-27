@@ -82,7 +82,7 @@ try {
   const boxPost = (path, o) => fetch(BASE + path, { method: 'POST', redirect: 'manual', headers: { 'X-Signin-Box': '1' }, body: form(o) });
   const follow = '/follow?q=heart%20failure&p=2';
   t = await (await boxPost('/auth/start', { email: 'di@example.com', next: follow })).text();
-  ok(t.startsWith('<button class="x"') && t.includes('<h1 id="signbox-t">Check your inbox</h1>') && !t.includes('<html'), 'box: "Check your inbox" inside the box, no page around it');
+  ok(t.startsWith('<button class="x"') && t.includes('<h2 class="boxt" id="signbox-t">Check your inbox</h2>') && !t.includes('<h1') && !t.includes('<html'), 'box: "Check your inbox" inside the box as a second-level heading (the page keeps one H1), no page around it');
   ({ code } = await sent());
   r = await boxPost('/auth/code', { email: 'di@example.com', code, next: follow });
   const di = r.headers.getSetCookie().find(c => c.startsWith('op_session=')).split(';')[0];

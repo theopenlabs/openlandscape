@@ -4,7 +4,7 @@ import { getDb, meta, norm } from './db.js';
 import { explain, classOf, CLASSES } from './explain.js';
 import { owns } from './owners.js';
 import { buildGroups, groupsOf, FDA_CLASS_TARGETS, LIST_TARGETS } from './targets.js';
-import { included as mapIncluded, includedTerms, diseaseMap, subtree } from './diseasemap.js';
+import { included as mapIncluded, includedTerms, diseaseMap, subtree, wordingSlug } from './diseasemap.js';
 
 const ACTIVE = ['RECRUITING', 'NOT_YET_RECRUITING', 'ACTIVE_NOT_RECRUITING', 'ENROLLING_BY_INVITATION'];
 const ACTIVE_SQL = ACTIVE.map(s => `'${s}'`).join(',');
@@ -522,7 +522,7 @@ export function trials({ area, drug, sponsor, phase, country, status = 'active',
   return {
     count, data: dataDates(),
     trials: rows.map(t => ({
-      nct: t.nct, url: ctgovUrl(t.nct), title: t.title, status: t.status, phase: t.phase_label, sponsor: t.sponsor,
+      nct: t.nct, url: ctgovUrl(t.nct), title: titleOf(t), status: t.status, phase: t.phase_label, sponsor: t.sponsor,
       drugs: progs.all(t.nct), conditions: JSON.parse(t.conditions), countries: JSON.parse(t.countries), sites: t.n_sites,
       enrollment: t.enrollment, start: t.start_date, primary_completion: t.primary_completion,
     })),
@@ -741,14 +741,21 @@ function explainProgram(p) {
   return explain({ name: p.name, mechanism: p.mechanism, curated: !!p.curated, epc: p.curated && p.mechanism ? null : epcOf(p.name), fdaUrl });
 }
 // The diseases a drug's trials list (not "Healthy volunteers"), most often first (case-insensitive), as registered.
-function testedFor(trials) {
+// `samePage` (a drug's own page): wordings that lead to the same disease page ("Obese Adults" and "Weight Loss") are one
+// entry, named by the wording most trials use; a trial that lists two of them counts once.
+function testedFor(trials, samePage = false) {
   const n = new Map();
-  for (const t of trials) for (const c of JSON.parse(t.conditions || '[]')) {
-    const k = c.trim().toLowerCase(); if (!k || /^healthy\b/.test(k)) continue;   // healthy volunteers are not a disease tested
-    if (!n.has(k)) n.set(k, { name: c.trim(), trials: 0 });
-    n.get(k).trials++;
+  for (const t of trials) {
+    const seen = new Set();
+    for (const c of JSON.parse(t.conditions || '[]')) {
+      const w = c.trim().toLowerCase(); if (!w || /^healthy\b/.test(w)) continue;   // healthy volunteers are not a disease tested
+      const k = samePage && wordingSlug(w) || w;
+      if (!n.has(k)) n.set(k, { trials: 0, names: new Map() });
+      const e = n.get(k); e.names.set(w, { name: c.trim(), trials: (e.names.get(w)?.trials || 0) + 1 });
+      if (!seen.has(k)) { seen.add(k); e.trials++; }
+    }
   }
-  return [...n.values()].sort((a, b) => b.trials - a.trials);
+  return [...n.values()].map(e => ({ name: [...e.names.values()].sort((a, b) => b.trials - a.trials)[0].name, trials: e.trials })).sort((a, b) => b.trials - a.trials);
 }
 // How the sponsor describes giving the drug: its intervention description (60+ characters) in the first of these trials
 // that has one (trials in order, most advanced first), else the brief summary of the first trial. Quoted, with its trial.
@@ -773,7 +780,9 @@ function sponsorWords(p, ncts) {
   return best && { ...best, url: ctgovUrl(best.nct) };
 }
 
-const trialOut = t => ({ nct: t.nct, url: ctgovUrl(t.nct), title: t.title, status: t.status, active: ACTIVE.includes(t.status), phase: t.phase_label, sponsor: t.sponsor,
+// A trial's title with its own name after it ("… Phase 3 (VANQUISH 1)") when the sponsor left the name out of the title.
+const titleOf = t => t.acronym && !String(t.title).toLowerCase().includes(t.acronym.toLowerCase()) ? `${t.title} (${t.acronym})` : t.title;
+const trialOut = t => ({ nct: t.nct, url: ctgovUrl(t.nct), title: titleOf(t), status: t.status, active: ACTIVE.includes(t.status), phase: t.phase_label, sponsor: t.sponsor,
   start: t.start_date, primary_completion: t.primary_completion, primary_completion_label: pretty(t.primary_completion), countries: JSON.parse(t.countries || '[]'), conditions: JSON.parse(t.conditions || '[]'), sites: t.n_sites });
 
 // Copy trials (biosimilar, equivalence, PK comparison) that name another company's marketed drug (comparator table, link.js):
@@ -811,12 +820,23 @@ export function drug(id) {
   if (!p) { const d = db.prepare('SELECT drug_id FROM drug_alias WHERE alias_norm=?').pluck().get(norm(id)); if (d) p = db.prepare('SELECT * FROM program WHERE id=?').get(d); }
   // A row merged into another by an official drug list (src/ingest/druglists.js): its old id opens the merged drug.
   if (!p) p = db.prepare("SELECT p.* FROM program_merge m JOIN program p ON p.id=m.program_id WHERE m.member_id=? AND m.role='merged'").get(id);
+  // An unchecked row's old address ("auto:lecanemab|eisaiinc") after the drug was checked by hand: its name opens the checked drug.
+  // After its owner became a known company the row is renamed ("auto:inclisiran|novartispharmaceuticals" -> "...|novartis"):
+  // the one row left with that name opens. Two or more: none (the address no longer says which).
+  if (!p && /^auto:[^|]+\|/.test(id)) {
+    const key = id.slice(5, id.indexOf('|'));
+    const d = db.prepare('SELECT drug_id FROM drug_alias WHERE alias_norm=?').pluck().get(norm(key));
+    if (d) p = db.prepare('SELECT * FROM program WHERE id=? AND curated=1').get(d);
+    if (!p) { const same = db.prepare("SELECT * FROM program WHERE id >= ? AND id < ? LIMIT 2").all(`auto:${key}|`, `auto:${key}}`); if (same.length === 1) p = same[0]; }
+  }
   if (!p) return null;
   const rows = db.prepare('SELECT t.* FROM trial_program tp JOIN trial t ON t.nct=tp.nct WHERE tp.program_id=?').all(p.id).map(trialOut)
     .sort((a, b) => b.active - a.active || (b.phase || '').localeCompare(a.phase || '') || (endOf(a.primary_completion) || '9').localeCompare(endOf(b.primary_completion) || '9'));
   const now = today();
-  const upcoming = rows.filter(t => t.active && endOf(t.primary_completion) >= now)
-    .map(t => ({ date: t.primary_completion, label: pretty(t.primary_completion), what: `Primary completion, ${t.phase}`, url: t.url, news: false }));
+  const lastDigit = t => +(String(t.phase).match(/(\d)(?!.*\d)/)?.[1] || 0);
+  const future = rows.filter(t => t.active && endOf(t.primary_completion) >= now);
+  const toDate = t => ({ date: t.primary_completion, label: pretty(t.primary_completion), what: `Primary completion, ${t.phase}`, url: t.url, news: false });
+  const upcoming = future.map(toDate);
   const news = p.drug_id ? db.prepare('SELECT * FROM catalyst WHERE drug_id=?').all(p.drug_id).filter(c => endOf(c.date) >= now)
     .map(c => ({ date: c.date, label: pretty(c.date), what: c.what, url: c.source_url, news: true, confirmed: !!c.confirmed })) : [];
   const ncts = rows.map(t => t.nct);
@@ -827,17 +847,22 @@ export function drug(id) {
     .sort((a, b) => b.date.localeCompare(a.date));
   const companyIds = JSON.parse(p.company_ids || '[]');
   const active = rows.filter(t => t.active);
-  const regPhase = Math.max(0, ...active.map(t => +(String(t.phase).match(/(\d)(?!.*\d)/)?.[1] || 0)));
+  const regPhase = Math.max(0, ...active.map(lastDigit));
+  // The stage as the landscape row names it: "Phase 2" when a trial is registered as that, else the top trials' own label ("Phase 1/2").
+  const top = active.filter(t => lastDigit(t) === regPhase);
+  const topLabel = top.some(t => t.phase === `Phase ${regPhase}`) ? `Phase ${regPhase}` : [...new Set(top.map(t => t.phase))].sort((x, y) => y.length - x.length)[0] || `Phase ${regPhase}`;
   return {
     id: p.id, name: p.name, curated: !!p.curated, aliases: JSON.parse(p.aliases || '[]'), mechanism: p.mechanism, mechanism_confirmed: !!p.mechanism_confirmed,
     targets: targetsOf(p), tags: p.tags, china: p.china, explain: explainProgram(p),
     company: p.company, companies: companyIds.map(c => db.prepare('SELECT id, name, country, ticker, listed FROM company WHERE id=?').get(c)).filter(Boolean),
     stage: p.status_level && p.status_level >= regPhase ? { label: p.status_label, url: p.status_source, news: !!p.status_news }
-      : { label: regPhase ? (regPhase === 4 ? 'Marketed (Phase 4 trial)' : `Phase ${regPhase}`) : 'No active trials', url: active[0]?.url || null, news: false },
+      : { label: regPhase ? (regPhase === 4 ? 'Marketed (Phase 4 trial)' : topLabel) : 'No active trials', url: active[0]?.url || null, news: false },
     other_use: p.status_level == null && p.status_label ? { label: p.status_label, url: p.status_source } : null,
     catalysts: [...news, ...upcoming].sort((a, b) => endOf(a.date).localeCompare(endOf(b.date))).slice(0, 12),
+    // The one date shown as "next", by the landscape row's rule: Phase 2+ trials first, any active trial otherwise, or a sooner news date.
+    next_catalyst: [...news, ...(future.some(t => lastDigit(t) >= 2) ? future.filter(t => lastDigit(t) >= 2) : future).map(toDate)].sort((a, b) => endOf(a.date).localeCompare(endOf(b.date)))[0] || null,
     trials: rows, active_trials: active.length,
-    tested_for: testedFor((active.length ? active : rows).map(t => ({ conditions: JSON.stringify(t.conditions) }))),
+    tested_for: testedFor((active.length ? active : rows).map(t => ({ conditions: JSON.stringify(t.conditions) })), true),
     sponsor_words: sponsorWords(p, (active.length ? active : rows).map(t => t.nct)),
     summary: (() => { const t = active[0] || rows[0]; if (!t) return null; try { const s = db.prepare('SELECT summary FROM trial WHERE nct=?').pluck().get(t.nct); return s ? { text: s.trim(), nct: t.nct, url: t.url, phase: t.phase } : null; } catch { return null; } })(),
     changes: recent.map(c => c.nct ? { date: c.date, label: pretty(c.date), kind: c.kind, nct: c.nct, url: c.source_url, before: c.before, after: c.after }
@@ -848,6 +873,18 @@ export function drug(id) {
   };
 }
 
+// A registry sponsor name that a hand-checked company already covers (its sponsor patterns, as company() matches them).
+// Its own page would repeat the checked one with fewer drugs, so Google is kept off it (19 Nov).
+const sponsorPatterns = db => db.prepare('SELECT sponsor_patterns FROM company').pluck().all()
+  .flatMap(ps => JSON.parse(ps || '[]')).map(p => String(p).toLowerCase().replace(/[%_]/g, ''));
+const coveredSponsor = (pats, name) => { const n = String(name).toLowerCase(); return pats.some(p => n.includes(p)); };
+// Unchecked company pages Google may show (19 Nov): sponsors no checked company covers, with a drug in an active trial.
+export function indexableSponsors() {
+  const db = getDb(), pats = sponsorPatterns(db);
+  return db.prepare(`SELECT DISTINCT t.sponsor FROM trial t JOIN trial_program tp ON tp.nct=t.nct JOIN program p ON p.id=tp.program_id
+    WHERE p.curated=0 AND EXISTS (SELECT 1 FROM trial_program a JOIN trial at ON at.nct=a.nct WHERE a.program_id=p.id AND at.status IN (${ACTIVE_SQL}))
+    ORDER BY t.sponsor`).pluck().all().filter(n => !coveredSponsor(pats, n));
+}
 // A hand-checked company (by seed id), or a plain registry sponsor (by exact sponsor name).
 export function company(id) {
   const db = getDb();
@@ -866,7 +903,7 @@ export function company(id) {
   const programs = progs.map(p => ({ id: p.id, name: p.name, curated: !!p.curated, mechanism: p.mechanism, targets: targetsOf(p), status: p.status_label, active_trials: activeBy.get(p.id) }))
     .filter(p => p.active_trials || p.curated).sort((a, b) => b.curated - a.curated || b.active_trials - a.active_trials || a.name.localeCompare(b.name));
   return {
-    id, curated: !!c, name: c ? c.name : id, country: c?.country || null, ticker: c?.ticker || null, listed: c ? c.listed : null,
+    id, curated: !!c, covered: !c && coveredSponsor(sponsorPatterns(db), id), name: c ? c.name : id, country: c?.country || null, ticker: c?.ticker || null, listed: c ? c.listed : null,
     cik: c?.cik || null, deal_filings: c?.cik ? filings(c.id, { deals_only: true, limit: 25 }) : [], recent_filings: c?.cik ? filings(c.id, { limit: 15 }) : [],
     sponsor_names: [...new Set(trialRows.map(t => t.sponsor))].slice(0, 12),
     programs: programs.slice(0, 200), programs_total: programs.length,

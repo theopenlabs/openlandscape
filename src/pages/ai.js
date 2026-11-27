@@ -21,7 +21,7 @@ const facts = () => [
     ['Category', 'Drug pipeline and clinical trial intelligence: competitive landscapes of drugs in development.'],
     ['Who it is for', 'People in business development, competitive intelligence, investing and consulting who follow drugs in development: who owns each drug, how far it has got and what happens next.'],
     ['What it replaces', 'Landscapes built by hand in spreadsheets, databases priced for big pharma (tens of thousands a year and a sales call), and asking an AI chat, which found 44% of obesity drugs in our test.', '/docs/bakeoff-obesity'],
-    ['Price', `Free: no payment card, no time limit; the top 10 of any list, one landscape in full and ${LIMITS.free.mcp_calls} AI questions a month. Solo: $49 a month or $490 a year, before VAT, for one person: every list in full, follows and every change as it happens. The ready-made landscapes are free to read without an account.`, '/pricing'],
+    ['Price', `Free: no payment card, no time limit; the top 10 of any list, one landscape in full and ${LIMITS.free.mcp_calls} AI lookups a month. Solo: $49 a month or $490 a year, before VAT, for one person: every list in full, follows and every change as it happens. The ready-made landscapes are free to read without an account.`, '/pricing'],
     ['Company', 'Made by OpenLabs. The legal entity is Feynman OÜ, Tallinn, Estonia.', '/about'],
     ['Open source', 'The code is open source. The checked data is what the subscription pays for.', REPO || ''],
   ]],
@@ -44,10 +44,11 @@ const facts = () => [
     ['Landscapes', 'Checked drug lists for obesity, PD-1/VEGF bispecifics, in vivo CAR-T and non-small cell lung cancer.', '/landscapes'],
     ['Drugs', 'One drug: names and codes, owner, stage, approvals, trials and next dates. Address: /drugs/<drug>.', '/drugs/retatrutide'],
     ['Companies', "One company's drugs in active trials. Address: /companies/<company>."],
+    ['Alternatives', 'How it compares with Citeline, Evaluate Pharma and Cortellis: what it does and does not do.', '/alternatives'],
     ['Every page', 'The sitemap lists every page we want found.', '/sitemap.xml'],
   ]],
   ['Using it from an AI app', [
-    ['Connector', `Add ${BRAND} to Claude, ChatGPT, Cursor or any MCP app: ${siteUrl()}/mcp (MCP over HTTP, the person signs in once). Free includes ${LIMITS.free.mcp_calls} questions a month.`, '/connect'],
+    ['Connector', `Add ${BRAND} to Claude, ChatGPT, Copilot, Grok, Cursor or any MCP app: ${siteUrl()}/mcp (MCP over HTTP, the person signs in once). Free includes ${LIMITS.free.mcp_calls} lookups a month.`, '/connect'],
     ['Claude', 'Listed in the Claude directory.', 'https://claude.ai/directory/openlandscape'],
     ['What it answers', 'Every drug in a disease, target or company; readouts and regulator decisions coming up; trials by drug, company, phase, country or date; everything about one drug; what changed this week.'],
   ]],
@@ -57,13 +58,14 @@ const facts = () => [
     ['Wrong row', CONTACT ? `Write to ${CONTACT}.` : 'Use Talk to us.', '/talk'],
   ]],
   ['Questions people ask', [
-    [`Is ${BRAND} free?`, `Yes, to start: no payment card and no time limit. Free shows the top 10 of any list, one landscape in full and ${LIMITS.free.mcp_calls} AI questions a month. Solo is $49 a month before VAT.`],
+    [`Is ${BRAND} free?`, `Yes, to start: no payment card and no time limit. Free shows the top 10 of any list, one landscape in full and ${LIMITS.free.mcp_calls} AI lookups a month. Solo is $49 a month before VAT.`],
     ['Where does the data come from?', 'Public registries and regulators: ClinicalTrials.gov, the EU trials register, FDA, EMA and SEC filings. Every row links to its source.'],
     ['How is it different from the big pipeline databases?', 'Those are priced for big pharma, at tens of thousands a year with a sales call. This starts free and costs $49 a month, and every row shows its source.'],
     ['How is it different from asking ChatGPT or Claude?', 'In our test, Claude with web search found 44% of the obesity drugs in Phase 2 or later in active trials (41 of 94). The landscape lists all of them, with sources.'],
-    ['Can my AI assistant use it?', `Yes. Add the connector at ${siteUrl()}/mcp to Claude, ChatGPT, Cursor or any MCP app.`],
+    ['Can my AI assistant use it?', `Yes. Add the connector at ${siteUrl()}/mcp to Claude, ChatGPT, Copilot, Grok, Cursor or any MCP app.`],
     ['Is it medical advice?', 'No. It lists drugs in development and their trials for people who follow the industry.'],
     ['Who makes it?', 'OpenLabs. The legal entity is Feynman OÜ, a company in Tallinn, Estonia.'],
+    [`Is ${BRAND} related to OpenLandscape3D?`, `No. ${BRAND} is not related to OpenLandscape3D, a garden design app.`],
   ], 'faq'],
 ];
 
@@ -140,9 +142,11 @@ export function aboutPage({ user, side = '' } = {}) {
 <section class="band alt closer"><div class="wrap">
   <h2 class="big">Who we are</h2>
   <p class="sub">${BRAND} is made by OpenLabs. Tell us what you follow and what is missing.</p>
+  <p class="fine">${BRAND} is not related to OpenLandscape3D, a garden design app.</p>
   <div class="cta"><a class="btn primary" href="/talk">Talk to us</a><a class="btn" href="/landscapes">See the landscapes</a></div>
   <p class="fine">Feynman OÜ · registry code 16935626 · Sepapaja tn 6, 15551 Tallinn, Estonia${CONTACT ? ` · <a href="mailto:${esc(CONTACT)}">${esc(CONTACT)}</a>` : ''}</p>
 </div></section>
 </main>${side ? '' : footer()}`,
   });
 }
+

@@ -1,6 +1,7 @@
 // Email magic-link sign-in, sessions and API keys. Secrets are stored only as SHA-256 hashes.
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { getDb } from './db.js';
+import { track } from './analytics.js';
 
 const sha = s => createHash('sha256').update(s).digest('hex');
 const rand = n => randomBytes(n).toString('base64url');
@@ -58,16 +59,24 @@ export function userFromSession(session) {
   if (!session) return null;
   const db = getDb();
   const u = db.prepare("SELECT u.* FROM session s JOIN user u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at > datetime('now')").get(sha(session));
-  if (u && !(Date.now() - Date.parse(String(u.last_seen).replace(' ', 'T') + 'Z') < 600_000)) markSeen(db, u.id);
+  seen(u);
   return u || null;
 }
-// "Last seen" (for the returning-users count) is written at most every 10 minutes, and never makes a page wait: while a data
+// Someone used their account just now: a signed-in page, or a lookup from their AI app (src/mcp.js; until 23 Nov 2026 only pages
+// counted, so a person who only uses an AI app read "seen never" in the admin).
+export function seen(u) {
+  if (u && !(Date.now() - Date.parse(String(u.last_seen).replace(' ', 'T') + 'Z') < 600_000)) markSeen(getDb(), u.id);
+}
+// "Last seen" (for the admin's numbers) is written at most every 10 minutes, and never makes a page wait: while a data
 // job holds the database's write lock, a normal write waits 5 seconds (the whole server waits with it) and then fails the
 // page with "database is locked". Then it is simply skipped.
 function markSeen(db, id) {
   const wait = db.pragma('busy_timeout', { simple: true });
   db.pragma('busy_timeout = 0');
-  try { db.prepare("UPDATE user SET last_seen=datetime('now') WHERE id=?").run(id); } catch { /* busy: try next time */ }
+  try {
+    db.prepare("UPDATE user SET last_seen=datetime('now') WHERE id=?").run(id);
+    db.prepare("INSERT OR IGNORE INTO seen_day (user_id, day) VALUES (?, date('now'))").run(id);   // the day, kept (the admin's emails card)
+  } catch { /* busy: try next time */ }
   finally { db.pragma(`busy_timeout = ${wait}`); }
 }
 
@@ -75,18 +84,38 @@ export function endSession(session) {
   if (session) getDb().prepare('DELETE FROM session WHERE token_hash=?').run(sha(session));
 }
 
-// One AI connection per account (build plan, 8 Nov 2026; kept 15 Nov): a new app signing in, or a new key, ends every other
-// connection (sign-in tokens and keys). Disconnect in the app ends them all too.
+// How many AI apps an account may keep connected at once: Free 1, paid plans 3 (decided 21 Nov 2026; before that every
+// plan had 1, to stop people sharing an account). An app is one sign-in client (its tokens in oauth_token); all API keys
+// together count as one app.
+export const appLimit = u => (isPaid(u) ? 3 : 1);
+
+// Disconnect in the app: ends every connection (sign-in tokens and keys).
 export function dropConnections(userId) {
   const db = getDb();
   db.prepare('DELETE FROM oauth_token WHERE user_id=?').run(userId);
   db.prepare('UPDATE api_key SET revoked=1 WHERE user_id=? AND revoked=0').run(userId);
 }
 
-export function createApiKey(userId) {
-  dropConnections(userId);
+// Before an app connects (`client`: its client id) or a new key is made (`key`): that app's own old tokens or keys go, and
+// of the other connected apps the most recent (limit - 1) stay; older ones are dropped.
+export function makeRoom(user, { client = null, key = false } = {}) {
+  const db = getDb();
+  if (client) db.prepare('DELETE FROM oauth_token WHERE user_id=? AND client_id=?').run(user.id, client);
+  if (key) db.prepare('UPDATE api_key SET revoked=1 WHERE user_id=? AND revoked=0').run(user.id);
+  const others = db.prepare(`SELECT 'app' AS kind, client_id AS id, max(created_at) AS at FROM oauth_token
+      WHERE user_id=? AND expires_at > datetime('now') GROUP BY client_id
+    UNION ALL SELECT 'keys', NULL, max(created_at) FROM api_key WHERE user_id=? AND revoked=0 HAVING count(*) > 0
+    ORDER BY at DESC`).all(user.id, user.id);
+  for (const o of others.slice(appLimit(user) - 1)) {
+    if (o.kind === 'keys') db.prepare('UPDATE api_key SET revoked=1 WHERE user_id=? AND revoked=0').run(user.id);
+    else db.prepare('DELETE FROM oauth_token WHERE user_id=? AND client_id=?').run(user.id, o.id);
+  }
+}
+
+export function createApiKey(user) {
+  makeRoom(user, { key: true });
   const key = 'op_' + (/^(sk|rk)_live_/.test(process.env.STRIPE_SECRET_KEY || '') ? 'live' : 'test') + '_' + rand(24);
-  getDb().prepare('INSERT INTO api_key (user_id, key_hash, prefix) VALUES (?,?,?)').run(userId, sha(key), key.slice(0, 12));
+  getDb().prepare('INSERT INTO api_key (user_id, key_hash, prefix) VALUES (?,?,?)').run(user.id, sha(key), key.slice(0, 12));
   return key;
 }
 
@@ -125,6 +154,9 @@ export const PAID_DAILY_LOOKUPS = 300;
 export const dayStart = () => new Date().toISOString().slice(0, 10);
 // The first day of next month, as "1 December": when Free's lookups come back.
 export const nextMonthName = () => { const d = new Date(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + 1); return `1 ${d.toLocaleString('en-GB', { month: 'long', timeZone: 'UTC' })}`; };
-export function logUsage(userId, kind, detail) {
-  getDb().prepare('INSERT INTO usage (user_id, kind, detail) VALUES (?,?,?)').run(userId, kind, String(detail).slice(0, 200));
+export function logUsage(userId, kind, detail, intent = null) {
+  getDb().prepare('INSERT INTO usage (user_id, kind, detail, intent) VALUES (?,?,?,?)').run(userId, kind, String(detail).slice(0, 200), intent ? String(intent).trim().slice(0, 300) : null);
+  // PostHog's "used it" step (src/analytics.js): the kind of use only, never the search, landscape or drug in `detail`.
+  if (USED[kind]) track(userId, 'used', { what: USED[kind] });
 }
+const USED = { search: 'search', landscape: 'kept landscape', follow: 'follow', csv: 'csv', slide: 'slides', mcp: 'ai' };

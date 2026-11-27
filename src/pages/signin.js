@@ -90,7 +90,7 @@ ${google ? `<a class="gbtn" href="/auth/google${qs(next)}">${gbtn}</a>
     body = `${msg ? line(msg) : ''}${startForm}`;
   }
   const close = dialog ? `<button class="x" type="button" data-box-close aria-label="Close">${icon('close', 18)}</button><div class="grab" aria-hidden="true"></div>` : '';
-  return { title, html: `${close}<h1${dialog ? ' id="signbox-t"' : ''}>${title}</h1>
+  return { title, html: `${close}${dialog ? `<h2 class="boxt" id="signbox-t">${title}</h2>` : `<h1>${title}</h1>`}
 ${lede ? `<p class="lede">${lede}</p>` : ''}
 ${body}` };
 }

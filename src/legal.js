@@ -8,7 +8,7 @@ import { icon } from '../web/icons.js';
 
 const CONTACT = 'hello@openlandscape.app';
 const mail = `<a href="mailto:${CONTACT}">${CONTACT}</a>`;
-const UPDATED = '17 Nov 2026';
+const UPDATED = '23 Nov 2026';
 // Facts about the company. A gap left empty shows as a marked gap on the page.
 export const WHO = { name: 'Feynman OÜ', code: '16935626', address: 'Sepapaja tn 6, 15551 Tallinn, Estonia', hosting: 'Helsinki, Finland' };
 const gap = (v, what) => v || `<mark>[${what}]</mark>`;
@@ -30,25 +30,28 @@ export const privacyPage = ({ user } = {}) => page({
     ['Who we are', `${whoWeAre}<p>${WHO.name} decides what happens with your data (in the law's words, the controller).</p>`],
     ['What we store', `<ul>
   <li><b>Your email address</b>, when you sign in. That is your account.</li>
-  <li><b>What you follow and search for</b>, so your Home can show it, and to see which landscapes people need.</li>
+  <li><b>What you follow, search for and open</b>, so your Home can show it, and to see which landscapes people need. When you are signed in, this includes the drug, company, disease, target and landscape pages you open, and the days you used your account.</li>
   <li><b>How you found us</b>: what you were doing when you made your account (for example following a drug, opening a shared landscape or connecting an AI app), and whether you pressed Choose Solo. We use it to see which ways in work.</li>
-  <li><b>What your AI app asks us</b>: when you connect Claude, ChatGPT or another app, it asks us on your behalf. We keep which of our tools it used and what it searched for, to count the Free plan's 25 questions a month. What you type in the AI app stays with that app, under its own privacy policy.</li>
+  <li><b>What your AI app asks us</b>: when you connect Claude, ChatGPT or another app, it asks us on your behalf. We keep which of our tools it used, what it searched for and, when the app sends it, a few words on why you asked (for example "comparing oral GLP-1s"). We use this to count the Free plan's 25 lookups a month and to learn what people need. What you type in the AI app stays with that app, under its own privacy policy.</li>
   <li><b>Messages you send us</b>: Talk to us keeps your email, company and message, and sends a copy to our inbox. "Which should we check next?" and the Team waitlist keep your email, what you asked for and the page you were on.</li>
   <li><b>The emails we send you</b>: which ones and when, so none goes out twice.</li>
   <li><b>Your plan and payments</b>: which plan you are on and the amount paid. Card details go to Stripe and never reach us.</li>
   <li><b>API keys</b>: we store only a fingerprint of each key, not the key itself.</li>
-  <li><b>Pages opened</b>: we count visits ourselves, with no outside analytics. For each page we keep the day, the page (not what you searched for), the site that sent you, the country (worked out from your internet address, which is then dropped), whether you use a phone or a computer, and whether you were signed in. People are told apart by a code that changes every day and cannot be traced back to you. We do not keep your address for this.</li>
+  <li><b>How people use the site</b>: PostHog records the pages opened, clicks and a replay of the screen, so we can see where the site is hard to use. Replays never show what you type. When you are signed in, PostHog knows you only by an account number (not your email), replays hide all the words on the screen, and page addresses leave out which drug, company or landscape you opened. Search words are never sent. In Europe we ask first (see Cookies); until you say yes, PostHog only counts visits, with no cookie, no replay and no account number. Separately, our server tells PostHog a few facts about each account, by account number only: when it was made and how you found us, when Choose Solo is pressed, when a plan starts or ends, the name of each AI tool your app uses (never what you asked), and the kind of thing you do, such as a search or a download (never what you searched for). This shows us where people stop on the way to paying.</li>
+  <li><b>Pages opened</b>: we also count visits ourselves. For each page we keep the day, the page (not what you searched for), the site that sent you, the country (worked out from your internet address, which is then dropped), whether you use a phone or a computer, and whether you were signed in. People are told apart by a code that changes every day and cannot be traced back to you. We do not keep your address for this. This count is separate from the pages kept with your account when you are signed in (above).</li>
   <li><b>Signed out</b>: your computer's internet address, the name your browser gives, and how many pages it opened that day, to keep the limit on pages for people who are not signed in. Deleted after 30 days.</li>
 </ul>`],
     ['Emails', `<p>Sign-in links, when you ask for one. On Solo, the Monday email with the week's changes in what you follow. On Free, an email when a regulator decides on a drug in your landscape. A welcome email when you make your account, an email with your landscape when you keep it, and a thank-you when you move to Solo.</p><p>Every email but sign-in links has an unsubscribe link. The same page can turn it back on.</p>`],
     ['Signing in with Google', `<p>If you choose to continue with Google, Google tells us your email address, your name and your profile picture. We keep only the email address. We do not get your Google password or access to anything else in your Google account.</p>`],
-    ['Cookies', `<p>No advertising or tracking cookies, and no outside analytics. We set only these:</p><ul>
+    ['Cookies', `<p>No advertising cookies. We set only these:</p><ul>
+  <li><b>PostHog</b>: a visitor code in a cookie and your browser's storage, so a visit can be followed from page to page and replayed. In the EU, the UK and nearby countries we ask first, and set it only if you say yes. Elsewhere it is set without asking. It lasts up to a year.</li>
+  <li><b>Your answer</b>: whether you said yes or no to PostHog's cookie, so we do not ask again. One year. To change your answer, clear this site's cookies and we will ask again.</li>
   <li><b>Signed in</b>: keeps you signed in for up to 60 days.</li>
   <li><b>Continue as</b>: after a Google sign-in, your email, so the sign-in page can offer "Continue as" next time. It stays for up to 400 days, also after you sign out.</li>
   <li><b>Light or dark</b>: the look you chose in Settings.</li>
   <li><b>Notes you closed</b>: so they do not come back.</li>
-  <li><b>During sign-in</b>: where to take you next, and a check for Google sign-in. Gone within an hour.</li>
-  <li><b>How you found us</b>: before you make an account, your browser keeps the site that sent you and the first page you opened (in its own storage, not a cookie). It is sent to us once, when you make your account, and then removed.</li>
+  <li><b>During sign-in</b>: where to take you next, what brought you to the sign-in page, and a check for Google sign-in. Gone within an hour.</li>
+  <li><b>How you found us</b>: before you make an account, a cookie keeps the site that sent you (its name only), the first page you opened and any tag on the link you followed. It holds no code that tells you apart from other visitors. We read it once, when you make your account, and it is then removed. Without an account it goes after 90 days.</li>
 </ul>`],
     ['Who else handles your data', `<ul>
   <li><b>Hetzner</b> hosts our server and its backups in ${WHO.hosting}.</li>
@@ -56,11 +59,12 @@ export const privacyPage = ({ user } = {}) => page({
   <li><b>Stripe</b> handles payments.</li>
   <li><b>Google</b> handles "Continue with Google" if you use it.</li>
   <li><b>Cloudflare</b> passes on email sent to ${CONTACT} to our inbox.</li>
+  <li><b>PostHog</b> records how people use the site (above), on its servers in the EU (Frankfurt).</li>
 </ul>
-<p>Resend, Stripe, Google and Cloudflare are US companies. They handle your data under the EU's standard contract terms for data sent outside the EU. We do not sell your data or share it with anyone else.</p>`],
+<p>Resend, Stripe, Google, Cloudflare and PostHog are US companies. They handle your data under the EU's standard contract terms for data sent outside the EU. We do not sell your data or share it with anyone else.</p>`],
     ['Why we use it', `<ul>
   <li><b>To give you what you signed up for</b>: your account, what you follow, your emails, your plan.</li>
-  <li><b>To keep it fair and make it better</b>: counting Free's questions, seeing which landscapes people need, counting visits, and keeping the limit on pages for people who are not signed in. The law calls this our legitimate interest.</li>
+  <li><b>To keep it fair and make it better</b>: counting Free's questions, seeing which landscapes people need, counting visits, seeing where the site is hard to use, and keeping the limit on pages for people who are not signed in. The law calls this our legitimate interest.</li>
   <li><b>Because the law says so</b>: payment records, for tax.</li>
 </ul>`],
     ['How long we keep it', `<p>For as long as you have an account. When you ask us to delete it, we do so within 30 days, and the copies in our backups are gone a week later. Payment records stay for 7 years, because Estonian accounting law says so.</p>`],

@@ -76,6 +76,14 @@ export async function sendAdminMail({ subject, text }) {
   return { dev: false };
 }
 
+// A personal note from the founder (src/checkins.js): from their own address, so replies go straight there. No List-Unsubscribe
+// header, so it reads as a one-to-one note; the email itself has a small unsubscribe line (checkins.js). Printed without RESEND_API_KEY.
+export async function sendPersonal({ from, to, bcc, subject, html, text, kind }) {
+  if (!process.env.RESEND_API_KEY) { console.log(`[dev] Email for ${to}: ${subject}\n${text}`); return { dev: true }; }
+  await resend({ from: `Lush at OpenLandscape <${from}>`, to: [to], ...(bcc ? { bcc: [bcc] } : {}), subject, html, text }, kind);
+  return { dev: false };
+}
+
 // Every email but the sign-in link: the Monday email, the welcome and big news (src/digest.js). Without RESEND_API_KEY it is
 // printed instead of sent. List-Unsubscribe lets mail apps show their own one-click unsubscribe button; replies go to
 // CONTACT_EMAIL (the welcome email asks people to reply).

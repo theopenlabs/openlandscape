@@ -7,14 +7,16 @@ import * as Q from './query.js';
 import * as A from './auth.js';
 import * as B from './billing.js';
 import { sendAdminMail, sendLoginEmail, sendTalkMessage, sendVariantNote } from './mail.js';
-import { handleMcp, setLinkFor } from './mcp.js';
+import { handleMcp, setLinkFor, listTools, SHOW_PER_MINUTE, MAX_BATCH } from './mcp.js';
+import { toolsPage } from './pages/tools.js';
 import { oauthRouter, pruneClients } from './oauth.js';
+import { track, ingestProxy } from './analytics.js';
 import { timingSafeEqual, createHash } from 'node:crypto';
 import { breakdown, diseaseMap, diseaseDrugs, wordingSlug, diseaseIndex } from './diseasemap.js';
 import { diseaseTop, startDiseaseTop } from './diseasetop.js';
 import { termSlug } from './diseasemap.js';
 import { BRAND, layout } from './pages/shared.js';
-import { landingPage, pricingPage, howWeCheckPage, bakeoffPage, talkPage } from './pages/public.js';
+import { landingPage, pricingPage, howWeCheckPage, bakeoffPage, talkPage, alternativesPage } from './pages/public.js';
 import { landscapePage, diseasePage, landscapesIndexPage, diseasesIndexPage } from './pages/landscapes.js';
 import { signinPage, signinBox } from './pages/signin.js';
 import { notFoundPage } from './pages/notfound.js';
@@ -23,7 +25,7 @@ import { connectPage, demoTerminal, setupPrompt } from './pages/connect.js';
 import { appPage } from './pages/app.js';
 import { guideTag } from './pages/guide.js';
 import { sidebar, appPath, searchHref, planName } from './pages/frame.js';
-import { drugPage, companyPage, targetPage, drugHref, companyHref } from './pages/entities.js';
+import { drugPage, companyPage, targetPage, drugHref, companyHref, TARGET_WORDS } from './pages/entities.js';
 import * as E from './entityquery.js';
 import { toCSV, drugName, creditLine, creditDay, creditPath, esc, limitBox } from '../web/table.js';
 import * as G from './google.js';
@@ -34,11 +36,13 @@ import { runMail, mailRouter, sendUpgrade, sendHello } from './digest.js';
 import { runWatch } from './watch.js';
 import * as V from './visits.js';
 import { alertJobs } from './jobrun.js';
+import { dailySearchConsole } from './searchconsole.js';
 import * as LIM from './limits.js';
 import { imageRouter, overviewSlideSvg, tableSlideSvg, slidePng, slideTitle } from './images.js';
 import { loadFilings } from './ingest/edgar.js';
 import * as R from './review.js';
 import * as ADM from './admin.js';
+import { handleAdminMcp } from './adminmcp.js';
 import { country } from './country.js';
 import { suggest, heading, didYouMean } from './suggest.js';
 
@@ -46,6 +50,13 @@ const PORT = +(process.env.PORT || 8080);
 const PROD = process.env.NODE_ENV === 'production';
 const app = express();
 app.set('trust proxy', 1);
+// The visitor's own address when Cloudflare sits in front (src/limits.js visitorIp); every limit, country and visit code uses req.ip.
+app.use((req, res, next) => {
+  req.viaCloudflare = LIM.fromCloudflare(req.ip);
+  const ip = LIM.visitorIp(req.ip, req.get('cf-connecting-ip'));
+  if (ip !== req.ip) Object.defineProperty(req, 'ip', { value: ip });
+  next();
+});
 app.disable('x-powered-by');
 getDb();
 
@@ -78,29 +89,46 @@ const okEmail = e => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e);
 const needUser = (req, res, next) => { const u = currentUser(req); if (!u) return res.status(401).json({ error: 'Sign in first.' }); req.user = u; next(); };
 
 // After a Solo checkout is recorded (payment page or webhook): the upgrade email, if it is due. Never holds up the page.
-const afterCheckout = r => { if (r?.uid) sendUpgrade(r.uid).catch(e => console.error('upgrade email', e.message)); };
+const afterCheckout = r => {
+  if (!r?.uid) return;
+  sendUpgrade(r.uid).catch(e => console.error('upgrade email', e.message));
+  track(r.uid, 'paid', { plan: r.plan }, { set: { plan: r.plan } });
+};
 // Stripe webhook needs the raw body, so it is registered before the JSON parser
 app.post('/billing/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
   try { const t = await B.handleWebhook(req.body, req.headers['stripe-signature'], afterCheckout); res.json({ received: t }); }
   catch (e) { console.error('webhook', e.message); res.status(400).send(e.message); }
 });
+// PostHog through our own address (src/analytics.js ingestProxy): before the JSON reader, so bodies go on untouched.
+// PostHog's guide asks for bodies up to 64mb (recordings come in chunks).
+app.all(/^\/ingest(\/|$)/, express.raw({ type: () => true, limit: '64mb' }), ingestProxy);
 app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ extended: false }));
 // A page loaded in a browser (src/visits.js): counted, nothing sent back.
-// At most 300 an hour from one internet address: past that, nothing is written (one script could fill the table).
+// At most 300 an hour from one internet address: past that, nothing is written (one script could fill the table). Only from our
+// own pages: a browser says so in Sec-Fetch-Site, or (older Safari) in Origin; a post with neither is a script. More limits in visits.js.
 const viewAllowed = hourCap(300, Infinity);
+const fromOurPage = req => { const s = req.get('sec-fetch-site'); return s ? s === 'same-origin' || s === 'same-site' : !!req.get('origin') && !crossSite(req); };
 app.post('/v', (req, res) => {
-  if (!ipAllowed(viewAllowed, req.ip)) return res.status(204).end();
-  try { V.recordView(req.body, { ip: req.ip, ua: req.get('user-agent') || '', user: currentUser(req), host: req.get('host') || '' }); }
+  if (!fromOurPage(req) || !ipAllowed(viewAllowed, req.ip)) return res.status(204).end();
+  // Our own pages, signed in (the admins' accounts and test accounts), are not counted: the admin's numbers leave those accounts out everywhere.
+  const viewer = currentUser(req);
+  if (viewer && (viewer.test || adminEmails().has(String(viewer.email).toLowerCase()))) return res.status(204).end();
+  try { V.recordView(req.body, { ip: req.ip, computer: LIM.ipKey(req.ip), ua: req.get('user-agent') || '', user: viewer, host: req.get('host') || '' }); }
   catch (e) { console.error('visit', e.message); }
   res.status(204).end();
 });
 // Send each page to its own address. Only GET/HEAD are redirected; MCP, billing and static files work on both.
-const DASH_ONLY = /^\/(app(\/|$)|start(\/|$)|signin|auth\/|follow(\/|$)|api\/(landscape|suggest|follow|changes|areas|keys|connection))/;
+// /search, /l/12 and /welcome too: the website has no such pages, so an old or relative link there goes to the dashboard (19 Nov:
+// Google found 138 /search links on the website, each a 404).
+const DASH_ONLY = /^\/(app(\/|$)|start(\/|$)|search\/?$|l\/[^/]+\/?$|welcome\/?$|signin|auth\/|follow(\/|$)|api\/(landscape|suggest|follow|changes|areas|keys|connection))/;
 const BOTH = /^\/(static|mcp|billing|admin|authorize|oauth\/|\.well-known\/|robots\.txt$|sitemap\.xml$|llms\.txt$)/;
 // Data pages (drug, company, disease, target, landscape) live on both: signed in on the dashboard's address, inside its
 // sidebar; signed out on the website's. 302, not 301: the answer depends on the visitor, so browsers must not keep it.
 const DATA_PAGE = /^\/(drugs|companies|targets|diseases|landscapes)(\/|$)/;
+// Nothing on the dashboard's address belongs in Google (20 Nov: /landscapes on it was showing in search). Every answer from it
+// says noindex, and its robots.txt lets Google in to read that: a page Google may not fetch stays in its results.
+if (DASH) app.use((req, res, next) => { if (req.hostname === DASH_HOST) res.set('X-Robots-Tag', 'noindex'); next(); });
 if (DASH) app.use((req, res, next) => {
   if (!['GET', 'HEAD'].includes(req.method) || BOTH.test(req.path)) return next();
   const onDash = req.hostname === DASH_HOST;
@@ -161,19 +189,25 @@ function keep(key, v) {
 const PUBLIC = {
   // chips: filters on the table (by drug tags); ask: example question for Claude; bakeoff: we tested this area against Claude with web search.
   // plain: the landscape's name for people outside the field (search page chips).
-  // seo: the browser tab title and search-result text, in the words people search with (the page's own stage only).
+  // seo: the browser tab title (n drugs, the data's month) and search-result text (n, the counts by stage, the data's day), in the words people search with (the page's own stage only).
   obesity: { area: 'obesity', title: 'Obesity drug landscape', plain: 'Obesity drugs', short: 'Obesity', crumb: 'Metabolic', bakeoff: true,
-    seo: { title: 'Obesity drug pipeline: GLP-1 and other drugs in trials',
-      desc: (n, updated) => `${n} obesity drugs in Phase 2+ trials: GLP-1s like semaglutide and tirzepatide, amylin, oral pills and more. Each with its source. Updated ${updated}.` },
+    seo: { title: (n, m) => `Obesity drug pipeline, ${m}: all ${n} drugs by phase`,
+      desc: (n, stages, updated) => `${stages}: every obesity drug in trials, with next readout dates. GLP-1s, amylin, oral pills. Updated ${updated}.` },
     chips: [['glp', 'GLP-1 based'], ['amylin', 'Amylin'], ['oral', 'Oral'], ['other', 'Other mechanisms']],
     ask: 'Which oral GLP-1s read out in the next six months?' },
   'pd1-vegf': { area: 'PD-1/VEGF', title: 'PD-(L)1 x VEGF bispecifics landscape', plain: 'Cancer drugs that block PD-1 and VEGF at once', short: 'PD-1/VEGF', crumb: 'Oncology',
+    seo: { title: (n, m) => `PD-1 x VEGF bispecifics, ${m}: ${n} drugs in trials`,
+      desc: (n, stages, updated) => `${n} PD-1/VEGF bispecifics (${stages}): ivonescimab, pumitamig, Pfizer and Merck drugs, with next readout dates. Updated ${updated}.` },
     ask: 'Which PD-1/VEGF bispecifics are in Phase 3, and which trial reads out first?' },
   // Almost every in vivo CAR-T program is in Phase 1, so this page starts at Phase 1.
   'invivo-cart': { area: 'in vivo CAR-T', title: 'In vivo CAR-T landscape', plain: 'CAR-T made inside the body', short: 'CAR-T made inside the body', crumb: 'Cell therapy', phase_min: 1,
+    seo: { title: (n, m) => `In vivo CAR-T pipeline, ${m}: ${n} drugs in trials`,
+      desc: (n, stages, updated) => `${n} in vivo CAR-T drugs (${stages}): CD19 and BCMA, for lymphoma, myeloma and lupus, with next readout dates. Updated ${updated}.` },
     ask: 'Which companies run in vivo CAR-T trials, and in which countries?' },
   // The fourth showcase (spec 16): Phase 3 and later, since lung cancer has hundreds of earlier drugs.
   nsclc: { area: 'non-small cell lung cancer', title: 'Non-small cell lung cancer drug landscape', plain: 'Non-small cell lung cancer', short: 'Non-small cell lung cancer', crumb: 'Oncology', phase_min: 3,
+    seo: { title: (n, m) => `NSCLC drug pipeline, ${m}: ${n} late-stage drugs`,
+      desc: (n, stages, updated) => `${n} lung cancer (NSCLC) drugs (${stages}): EGFR, ALK, KRAS, PD-1 and ADCs, with next readout dates and sources. Updated ${updated}.` },
     ask: 'Which Phase 3 lung cancer trials read out in the next six months?' },
 };
 
@@ -210,14 +244,30 @@ const cutLine = (shown, total) => (total > shown ? `First ${shown.toLocaleString
 const overRows = (user, programs) => programs.slice(0, A.isPaid(user) ? LIM.TOP_WHEN_OVER : 0);
 // Public pages opened signed out (drug, company, target, disease and ready-made landscape pages): 60 an hour and 200 a day
 // per computer, then the sign-in page, which brings them back here. Google and Bing, checked by their address, pass, and so do
-// verified AI crawlers up to 2,000 pages an hour each (src/limits.js isAiCrawler).
+// verified AI crawlers up to 2,000 pages an hour each (src/limits.js isAiCrawler), and so do crawlers Cloudflare has checked
+// (src/limits.js isVerifiedCrawler; its mark is believed only on requests that came through Cloudflare).
 const PUBLIC_PAGE = /^\/(drugs|companies|targets|diseases)\/[^/]+$|^\/landscapes\/[^/.]+$/;
 app.use(async (req, res, next) => {
   if (req.method !== 'GET' || !PUBLIC_PAGE.test(req.path) || currentUser(req)) return next();
   if (await LIM.isSearchBot(req.get('user-agent'), req.ip)) return next();
   if (await LIM.isAiCrawler(req.get('user-agent'), req.ip)) return next();
+  if (req.viaCloudflare && LIM.isVerifiedCrawler(req.get('x-ol-verified-bot'), req.get('user-agent'))) return next();
   if (LIM.countPage(req.ip, new Date(), req.get('user-agent'))) return next();
   res.redirect(302, `/signin?limit=1&next=${encodeURIComponent(req.originalUrl)}`);
+});
+// The drug, company, target, disease and landscape pages an account opens, signed in, are kept with the account (usage 'page',
+// once a day per page; since 23 Nov 2026, said on the privacy page): before, someone who only read pages left nothing but a
+// count of drugs, so the admin could not tell what they had come for. Never sent to PostHog (src/auth.js logUsage).
+app.use((req, res, next) => {
+  const user = req.method === 'GET' && PUBLIC_PAGE.test(req.path) ? currentUser(req) : null;
+  if (user) res.on('finish', () => {
+    if (res.statusCode !== 200) return;
+    try {
+      const page = decodeURIComponent(req.path).slice(0, 200);
+      if (!getDb().prepare("SELECT 1 FROM usage WHERE user_id=? AND kind='page' AND detail=? AND at >= ?").get(user.id, page, A.dayStart())) A.logUsage(user.id, 'page', page);
+    } catch (e) { console.error('page note', e.message); }
+  });
+  next();
 });
 app.get('/', (req, res) => {
   const L = showL(PUBLIC.obesity);
@@ -246,7 +296,7 @@ app.get('/diseases', (req, res) => {
 });
 app.get('/landscapes', (req, res) => {
   const user = currentUser(req);
-  res.send(landscapesIndexPage(showcaseList(), { user, paid: !!user && A.isPaid(user), side: sideFor(user), browse: browseDiseases() }));
+  res.send(landscapesIndexPage(showcaseList(), { user, paid: !!user && A.isPaid(user), side: sideFor(user), browse: browseDiseases(), targets: listedTargets() }));
 });
 // Downloads are part of Solo (15 Nov 2026: this file was open to anyone before, though its button was Solo only). Signed out it
 // asks to sign in; on Free it shows Pricing.
@@ -275,20 +325,33 @@ app.get('/landscapes/:slug', (req, res) => {
 // top 20, and the meter above the list says why. Returns null for the full list, else { rows, after, top } (after: the box under
 // the rows, signed out; top: the meter above the list, signed in).
 const PAGE_TOP = 20;
+// On Free a list opens with its top LIST_STEP drugs and only those count toward the 500 free drugs a month; "Show 50 more" and
+// "Show all" (?show=100, ?show=all) show and count the rest (23 Nov 2026: one disease page with 444 drugs used a new
+// account's whole month before they had scrolled). Paid plans get the whole list, as before.
+const LIST_STEP = 50;
 // `total`: the list's whole count when `programs` is already cut (a disease page's list stops at 500).
-function listCut(user, programs, next, total = programs.length) {
+function listCut(user, programs, req, total = programs.length) {
+  const next = req.originalUrl, f = x => x.toLocaleString('en-US');
   if (user) {
-    const u = LIM.useDrugs(user, programs.map(p => p.id));
-    if (u.ok) return null;
+    const want = A.isPaid(user) || req.query.show === 'all' ? programs.length : Math.min(programs.length, Math.max(LIST_STEP, Math.floor(+req.query.show) || LIST_STEP));
+    const shown = programs.slice(0, want), u = LIM.useDrugs(user, shown.map(p => p.id));
+    if (u.ok) {
+      if (want >= programs.length) return null;
+      const more = Math.min(programs.length, want + LIST_STEP);
+      return { rows: shown, after: `<div class="offer" id="more"><h3>Showing the top ${f(want)} of ${f(total)} drugs</h3><p>Each drug you are shown counts toward your ${f(LIM.DRUGS.free.month)} free drugs a month, so the list opens ${LIST_STEP} at a time. Solo shows every list in full.</p><a class="btn primary" href="${esc(req.path)}?show=${more}" rel="nofollow">Show ${f(more - want)} more</a> <a class="btn" href="${esc(req.path)}?show=all" rel="nofollow">Show all ${f(programs.length)}</a></div>` };
+    }
     const then = { tomorrow: 'The rest open tomorrow.', later: 'The rest open as room frees up.', free: 'Solo shows every list in full.' }[u.note.when];
     return { rows: programs.slice(0, PAGE_TOP), top: limitBox({ ...u.note, say: `Showing the top ${PAGE_TOP} of ${total.toLocaleString('en-US')}. ${then}` }) };
   }
   if (programs.length <= PAGE_TOP) return null;
-  return { rows: programs.slice(0, PAGE_TOP), after: `<div class="offer"><h3>See all ${programs.length} drugs</h3><p>Sign in free to see the whole list. No card, no password.</p><a class="btn primary" href="/signin?next=${encodeURIComponent(next)}">Sign in free</a></div>` };
+  return { rows: programs.slice(0, PAGE_TOP), after: `<div class="offer"><h3>See all ${programs.length} drugs</h3><p>Sign in free to see the whole list. No card, no password.</p><a class="btn primary" href="/signin?all=1&amp;next=${encodeURIComponent(next)}" rel="nofollow">Sign in free</a></div>` };
 }
 app.get('/drugs/:id', (req, res) => {
   const d = cached('D:' + req.params.id, () => Q.drug(req.params.id));
   if (!d) return notFound(req, res, 'drug');
+  // A checked drug's old address with spaces ("/drugs/bi 3034701") moves to the hyphen one (step 20).
+  // So does an unchecked row's old "auto:" address once the drug is checked by hand, or once the row is renamed (step 20).
+  if ((d.curated && req.params.id === d.id && d.id.includes(' ')) || (req.params.id.startsWith('auto:') && req.params.id !== d.id)) return res.redirect(301, drugHref(d.id) + (req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : ''));
   // The hand-checked landscapes this drug is in, for the crumbs
   const inLandscapes = Object.entries(PUBLIC).filter(([, p]) => cached('L:' + p.area, () => Q.landscape({ area: p.area, phase_min: p.phase_min || 2 })).programs.some(x => x.id === d.id))
     .map(([slug, p]) => ({ slug, title: p.title.replace(/( drug)? landscape$/, '') }));
@@ -318,10 +381,10 @@ app.get('/diseases/:slug', (req, res) => {
   if (user) {
     if (!cache.has('DL:' + d.slug) && landscapeBusy(user)) return res.status(429).type('text/plain').send(BUSY_MSG);
     list = cached('DL:' + d.slug, () => diseaseDrugs(d.slug));
-    cut = listCut(user, list.programs, req.originalUrl, list.stats.programs);
+    cut = listCut(user, list.programs, req, list.stats.programs);
     if (cut) list = { ...list, programs: cut.rows };
   }
-  res.send(diseasePage(d, { user, side: sideFor(user), updated: Q.dataDates().trials, list, meter: cut?.top || '' }));
+  res.send(diseasePage(d, { user, side: sideFor(user), updated: Q.dataDates().trials, list, meter: cut?.top || '', more: cut?.after || '' }));
 });
 app.get('/companies/:id', (req, res) => {
   // A company page not built yet runs a landscape search (up to a second): signed in, under the 30-a-minute limit
@@ -329,9 +392,11 @@ app.get('/companies/:id', (req, res) => {
   const signedIn = currentUser(req);
   if (signedIn && !cache.has('CV:' + req.params.id) && landscapeBusy(signedIn)) return res.status(429).type('text/plain').send(BUSY_MSG);
   const c = cached('CV:' + req.params.id, () => E.companyView(req.params.id));
+  // Google drops a final full stop from addresses ("Lupin Ltd." came back as "Lupin Ltd", 26 Nov 2026): that one moves to the dotted name.
+  if (!c && !req.params.id.endsWith('.') && Q.company(req.params.id + '.')) return res.redirect(301, `/companies/${encodeURIComponent(req.params.id + '.')}`);
   if (!c) return notFound(req, res, 'company');
   const user = currentUser(req), paid = !!user && A.isPaid(user), following = followOf(user, 'company', c.id);
-  const cut = listCut(user, c.L.programs, req.originalUrl);
+  const cut = listCut(user, c.L.programs, req);
   res.send(companyPage(cut ? { ...c, L: { ...c.L, programs: cut.rows } } : c, { user, paid, following, notice: entityNotice(req, user), side: sideFor(user, following ? 'l' + following.id : ''), signin: boxFor(req, user), after: cut?.after || '', top: cut?.top || '' }));
 });
 app.get('/targets/:id', (req, res) => {
@@ -339,12 +404,16 @@ app.get('/targets/:id', (req, res) => {
   if (!t) return notFound(req, res, 'target');
   const user = currentUser(req);
   const following = user ? getDb().prepare('SELECT id FROM saved_landscape WHERE user_id=? AND kind IS NULL AND lower(query)=lower(?)').pluck().get(user.id, t.landscape.area) : null;
-  const cut = listCut(user, t.landscape.programs, req.originalUrl);
+  const cut = listCut(user, t.landscape.programs, req);
   if (cut) t = { ...t, landscape: { ...t.landscape, programs: cut.rows } };
   res.send(targetPage(t, { after: cut?.after || '', top: cut?.top || '', user, paid: !!user && A.isPaid(user), following: following && { id: following, href: landHref({ id: following, query: t.landscape.area }) }, line: E.TARGET_LINES[String(t.id).toLowerCase()] || null, side: sideFor(user, following ? 'l' + following : ''), signin: boxFor(req, user) }));
 });
 app.get('/connect', (req, res) => {
   res.send(connectPage({ user: currentUser(req), origin: origin(req), demo: demo() }));
+});
+// The MCP tool reference (27 Nov 2026), for directory reviews: inputs, read/write, errors and limits of every tool.
+app.get('/connect/tools', async (req, res, next) => {
+  try { const user = currentUser(req); res.send(toolsPage(await listTools(), { user, side: sideFor(user), showPerMinute: SHOW_PER_MINUTE, maxBatch: MAX_BATCH })); } catch (e) { next(e); }
 });
 // Three real events beside the pricing headline: the two newest regulator decisions in the showcase landscapes, then the next date.
 function pricingFeed() {
@@ -361,23 +430,36 @@ function pricingFeed() {
 app.get('/pricing', (req, res) => res.send(pricingPage({ user: currentUser(req), cancelled: req.query.cancelled, feed: pricingFeed(), today: Q.today() })));
 // ChatGPT directory submission: OpenAI checks we own the domain by reading this token (set OPENAI_APPS_CHALLENGE on the server).
 // For Google (step 12): robots.txt keeps it out of the app, sign-in and data calls and names the sitemap; the dashboard's own
-// address is closed to it (signed out, its pages send people to the website anyway). The sitemap lists the pages Google may
+// address is open to it but every answer there says noindex (above). /follow is not kept out either (20 Nov: Google listed a
+// Follow link it could not fetch): fetched, it ends on a noindex sign-in page, and the links say nofollow. The sitemap lists the pages Google may
 // show: the website's own, the ready-made landscapes, every checked drug and company, and each disease page with active trials.
 app.get('/robots.txt', (req, res) => {
-  if (DASH && req.hostname === DASH_HOST) return res.type('text/plain').send('User-agent: *\nDisallow: /\n');
+  if (DASH && req.hostname === DASH_HOST) return res.type('text/plain').send('User-agent: *\nDisallow: /api/\nDisallow: /auth/\n');
   // AI crawlers are named and welcome (18 Nov 2026, step 20): signed out the pages show the top of each list, so being
   // read by AI search and training means being named in AI answers. They follow the same rules as everyone else.
   const AI_BOTS = ['GPTBot', 'OAI-SearchBot', 'ChatGPT-User', 'ClaudeBot', 'Claude-SearchBot', 'Claude-User', 'PerplexityBot', 'Perplexity-User', 'Google-Extended', 'Applebot-Extended', 'CCBot'];
-  res.type('text/plain').send([...AI_BOTS.map(b => `User-agent: ${b}`), 'User-agent: *', ...['/app', '/signin', '/auth/', '/api/', '/billing/', '/oauth/', '/authorize', '/follow', '/start', '/admin', '/mcp', '/unsubscribe'].map(p => `Disallow: ${p}`),
+  res.type('text/plain').send([...AI_BOTS.map(b => `User-agent: ${b}`), 'User-agent: *', ...['/app', '/signin', '/auth/', '/api/', '/billing/', '/oauth/', '/authorize', '/search', '/start', '/admin', '/mcp', '/unsubscribe'].map(p => `Disallow: ${p}`),
     '', `Sitemap: ${siteBase(req)}/sitemap.xml`, ''].join('\n'));
 });
 const siteBase = req => (process.env.PUBLIC_URL || origin(req)).replace(/\/$/, '');
 const sitemapPaths = () => cached('sitemap', () => {
     const db = getDb(), { nodes } = diseaseMap();
-    return ['/', '/landscapes', '/diseases', '/pricing', '/connect', '/how-we-check', '/about', '/ai', '/docs/bakeoff-obesity', ...Object.keys(PUBLIC).map(s => `/landscapes/${s}`),
+    return ['/', '/landscapes', '/diseases', '/pricing', '/connect', '/connect/tools', '/how-we-check', '/about', '/ai', '/alternatives', '/docs/bakeoff-obesity', ...Object.keys(PUBLIC).map(s => `/landscapes/${s}`),
       ...db.prepare('SELECT id FROM program WHERE curated=1 ORDER BY id').pluck().all().map(drugHref),
       ...db.prepare('SELECT id FROM company ORDER BY id').pluck().all().map(companyHref),
-      ...[...nodes.values()].filter(n => n.active > 0).map(n => `/diseases/${termSlug(n.name)}`).sort()];
+      ...Q.indexableSponsors().map(companyHref),
+      ...[...nodes.values()].filter(n => n.active > 0).map(n => `/diseases/${termSlug(n.name)}`).sort(), ...listedTargets().map(t => `/targets/${encodeURIComponent(t.slug)}`)];
+});
+// Target pages for the sitemap (step 20): the drug classes people search for (TARGET_WORDS), and every target that 10 or more
+// drugs are recorded against. Counting recorded targets is quick; counting each page's list would take a minute.
+const SITEMAP_TARGET_MIN = 10;
+// Also the "Browse by target" box on /landscapes: [{ slug, name }], by name.
+const listedTargets = () => cached('TL', () => {
+  const { byRow, groups } = Q.storedTargets(), n = new Map();
+  for (const gs of byRow.values()) for (const g of gs) n.set(g.slug, (n.get(g.slug) || 0) + 1);
+  const big = [...n].filter(([, k]) => k >= SITEMAP_TARGET_MIN).map(([slug]) => slug);
+  return [...new Set([...Object.keys(TARGET_WORDS), ...big])].map(slug => ({ slug, name: Q.TARGETS[slug]?.name || groups.bySlug.get(slug)?.name }))
+    .filter(t => t.name).sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
 });
 app.get('/sitemap.xml', (req, res) => {
   const base = siteBase(req), paths = sitemapPaths();
@@ -386,6 +468,11 @@ app.get('/sitemap.xml', (req, res) => {
 // OpenAI's domain check for the ChatGPT app (16 Nov 2026). The token is public by design (OpenAI reads it here), so it lives in the code.
 const OPENAI_CHALLENGE = process.env.OPENAI_APPS_CHALLENGE || 'T7k2KF-u05LGmxLv6OPM4Hdwf38RYg-B2_DLpQSWbFc';
 app.get('/.well-known/openai-apps-challenge', (req, res) => res.type('text/plain').send(OPENAI_CHALLENGE.trim()));
+// Meta's Muse domain check for the connector (27 Nov 2026): the file at /.well-known/muse-challenge/<token> holds
+// "muse-challenge=<token>". Public by design, like OpenAI's. Another token can be added in MUSE_CHALLENGES (comma list).
+const MUSE_CHALLENGES = ['8ea8bab23ee36afa183166465c59e9ec019205865b5a90321225457a4f944500', ...String(process.env.MUSE_CHALLENGES || '').split(',')].map(s => s.trim()).filter(Boolean);
+app.get('/.well-known/muse-challenge/:token', (req, res) => (MUSE_CHALLENGES.includes(req.params.token)
+  ? res.type('text/plain').send(`muse-challenge=${req.params.token}\n`) : res.status(404).type('text/plain').send('Not found\n')));
 app.get('/skill/SKILL.md', (req, res) => res.type('text/markdown').send(readFileSync(new URL('../client/skills/openlandscape/SKILL.md', import.meta.url), 'utf8')));
 // The setup prompt that "Copy setup prompt" copies, for agents that would rather fetch it.
 app.get('/setup.md', (req, res) => res.type('text/markdown').send(setupPrompt(origin(req))));
@@ -393,6 +480,10 @@ app.get('/setup.md', (req, res) => res.type('text/markdown').send(setupPrompt(or
 app.get('/llms.txt', (req, res) => res.type('text/plain; charset=utf-8').send(llmsTxt()));
 app.get('/ai', (req, res) => { const user = currentUser(req); res.send(aiPage({ user, side: sideFor(user) })); });
 app.get('/about', (req, res) => { const user = currentUser(req); res.send(aboutPage({ user, side: sideFor(user) })); });
+app.get('/alternatives', (req, res) => {
+  const user = currentUser(req), checked = getDb().prepare('SELECT count(*) FROM program WHERE curated=1').pluck().get();
+  res.send(alternativesPage(showL(PUBLIC.obesity), { user, side: sideFor(user), checked }));
+});
 // IndexNow (Bing, which ChatGPT search reads, and Yandex): the key file that proves the site is ours.
 app.get(`/${INDEXNOW_KEY}.txt`, (req, res) => res.type('text/plain').send(INDEXNOW_KEY));
 app.get('/privacy', (req, res) => res.send(privacyPage({ user: currentUser(req) })));
@@ -445,7 +536,7 @@ app.post('/api/request', (req, res) => {
 // The same box opens over a page for a Follow press signed out (src/pages/signin.js signinDialog): its forms are sent by
 // web/ui.js with the X-Signin-Box header, and get back the box's next state, or { go } once signed in.
 // After a Google sign-in a long-lived cookie keeps that email (kept on sign-out): the button then reads "Continue as …".
-const NEXT = 'op_next';
+const NEXT = 'op_next', WHY = 'op_why';
 const GLAST = 'op_glast';
 // Only a path on this site: not //host, not /\host (browsers read a backslash as a slash), no control characters.
 const safeNext = n => (typeof n === 'string' && /^\/(?!\/)/.test(n) && !/[\\\x00-\x1f]/.test(n) ? n.slice(0, 300) : '');
@@ -508,7 +599,10 @@ const firstStop = (n, isNew) => {
   return n;
 };
 // Why a new account was made, from where it was going (step 12): kept on the account for /admin/metrics' funnel.
-function cameFrom(n) {
+// `why`: what sent them to the sign-in page from a drug, company, target, disease or landscape page (the WHY cookie): 'list' for
+// "Sign in free" under a cut list ("See all 120 drugs"), 'limit' for the signed-out page limit. Until 23 Nov 2026 both, and any
+// other sign-in from such a page, were kept as "pagelimit:…", so those older accounts cannot be told apart.
+function cameFrom(n, why = '') {
   n = safeNext(n);
   const w = n.match(/^\/(?:app\/)?welcome\?from=([^&]+)/);   // "Sign up free" in a Follow box: onboarding, with the Follow press
   if (w) { try { n = decodeURIComponent(w[1]); } catch { /* keep n */ } }
@@ -521,24 +615,32 @@ function cameFrom(n) {
   if (/^\/(?:app\/)?search\?.*[?&]s=follow/.test(n)) return 'follow:landscape';
   if (/^\/(?:app\/)?search\?/.test(n)) return 'shared:search';
   const m = n.match(/^\/(drugs|companies|targets|diseases|landscapes)\//);
-  if (m) return `pagelimit:${m[1]}`;
+  if (m) return `${why === 'list' || why === 'limit' ? why : 'page'}:${m[1]}`;
   return n && n !== home() && n !== '/' ? 'other' : 'signin';
 }
-// A new account: where from, why (cameFrom), and the welcome email at once (src/digest.js sendHello; the hourly timer retries).
+// A new account: where from (the first visit, kept in a cookie: src/visits.js), why (cameFrom), and the welcome email at once (src/digest.js sendHello; the hourly timer retries).
 const noteSignup = (user, req, next) => {
   LIM.markSignup(user.id, req.ip);
-  getDb().prepare('UPDATE user SET came_from=? WHERE id=? AND came_from IS NULL').run(cameFrom(next), user.id);
-  sendHello(user).catch(e => console.error('hello', e.message));
+  const came = cameFrom(next, cookies(req)[WHY]);
+  V.noteFirstVisit(user.id, cookies(req)[V.FIRST_COOKIE], req.get('host') || '');
+  getDb().prepare('UPDATE user SET came_from=? WHERE id=? AND came_from IS NULL').run(came, user.id);
+  track(user.id, 'signed_up', { via: user.signin_via || 'email', came_from: came }, { set: { plan: user.plan || 'free' }, setOnce: { joined: new Date().toISOString().slice(0, 10), came_from: came } });
+  sendHello({ ...user, came_from: user.came_from || came }).catch(e => console.error('hello', e.message));   // with where they came from, so one from Claude gets the Claude hello
 };
 const afterSignin = (req, res, next = '', isNew = false) => {
   const n = firstStop(safeNext(next) || safeNext(cookies(req)[NEXT]), isNew);
   res.append('Set-Cookie', `${NEXT}=; Path=/; Max-Age=0`);
+  res.append('Set-Cookie', `${WHY}=; Path=/; Max-Age=0`);
   if (inBox(req)) return res.json({ go: n || home() });
   res.redirect(n || home());
 };
 app.get('/signin', (req, res) => {
   const n = safeNext(req.query.next);
   if (n) res.setHeader('Set-Cookie', `${NEXT}=${encodeURIComponent(n)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600${PROD ? '; Secure' : ''}`);
+  // What sent them here from a page (cameFrom): the page limit (?limit=1) or "Sign in free" under a cut list (?all=1). Any other
+  // way in clears it, so an earlier reason is not kept for a later sign-up.
+  const why = req.query.limit === '1' ? 'limit' : req.query.all === '1' ? 'list' : '';
+  res.append('Set-Cookie', `${WHY}=${why}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${why ? 3600 : 0}${PROD ? '; Secure' : ''}`);
   sendSignin(req, res, { next: n });
 });
 // Sign-in emails: besides 3 per address in 10 minutes, at most 10 an hour from one internet address and a total an hour,
@@ -573,7 +675,7 @@ app.post('/auth/*', (req, res, next) => (crossSite(req) ? res.status(403).send('
 app.post('/auth/start', async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase(), next = safeNext(req.body.next);
   if (!okEmail(email)) return sendSignin(req, res, { state: 'bademail', email });
-  if (REVIEWER && email === REVIEWER.email) return sendSignin(req, res, { email, askCode: true });
+  if (REVIEWER?.emails.has(email)) return sendSignin(req, res, { email, askCode: true });
   // A new account: no throwaway address, no second form of an existing one, at most 5 a day from one computer (src/limits.js).
   const no = LIM.signupProblem(email, req.ip);
   // Another form of an existing account's address (+tag, Gmail dots): the usual "sent" screen, so the page never says that
@@ -596,13 +698,14 @@ app.post('/auth/start', async (req, res) => {
 });
 // Directory reviewers (Claude, ChatGPT) cannot open our sign-in emails, so one account signs in with a fixed code instead.
 // Set REVIEWER_EMAIL and REVIEWER_CODE on the server; remove them to turn this off. The account gets the Solo plan.
+// REVIEWER_EMAIL may list several addresses, comma-separated, sharing the code (Meta's Muse review asks for two test users).
 const REVIEWER = process.env.REVIEWER_EMAIL && process.env.REVIEWER_CODE?.length >= 12
-  ? { email: process.env.REVIEWER_EMAIL.trim().toLowerCase(), code: Buffer.from(process.env.REVIEWER_CODE) } : null;
+  ? { emails: new Set(process.env.REVIEWER_EMAIL.split(',').map(e => e.trim().toLowerCase()).filter(Boolean)), code: Buffer.from(process.env.REVIEWER_CODE) } : null;
 let codeTries = { n: 0, since: Date.now() };
 // The 6-digit code from the sign-in email, or the reviewer's fixed code.
 app.post('/auth/code', (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase(), next = safeNext(req.body.next);
-  if (REVIEWER && email === REVIEWER.email) {
+  if (REVIEWER?.emails.has(email)) {
     if (Date.now() - codeTries.since > 3600_000) codeTries = { n: 0, since: Date.now() };
     if (++codeTries.n > 20) return sendSignin(req, res, { email, askCode: true, error: 'Too many tries. Wait an hour and try again.' });
     const code = Buffer.from(String(req.body.code || ''));
@@ -696,7 +799,7 @@ function dashPage(req, res, view, extra = {}) {
   const followed = (extra.followed || followedAreas(user.id)).map(f => (paid && f.n == null ? { ...f, n: recentOf(f).count } : f));
   const notice = String(req.query.notice || '').slice(0, 400);
   res.send(appPage({ view, user, paid, followed, release: Q.releaseInfo(), data: Q.dataDates(), notice, origin: origin(req),
-    followLimit: A.followLimit(paid ? user : { plan: 'solo' }), ai: connectedApp(user.id), lookups: paid ? null : A.usageCount(user.id, 'mcp', A.monthStart()),
+    followLimit: A.followLimit(paid ? user : { plan: 'solo' }), ai: appsLabel(connectedApps(user.id)), lookups: paid ? null : A.usageCount(user.id, 'mcp', A.monthStart()),
     guide: guideFor(req, user, followed, { on: view === 'landscape' && extra.landscape ? 'l' + extra.landscape.id : '', home: view === 'home' }), ...extra, followed }));
 }
 // Whether they searched something other than what they keep or follow (the setup guide's second step).
@@ -747,7 +850,7 @@ app.get('/app', (req, res) => {
   const welcome = req.query.paid && paid ? planName(user) : '';
   const keys = A.listApiKeys(user.id);
   dashPage(req, res, 'home', { followed, welcome, keys, showcase: followed.length ? [] : showcaseRows(),
-    connected: { app: connectedApp(user.id), key: keys.some(k => !k.revoked) } });
+    connected: { app: appsLabel(connectedApps(user.id)), key: keys.some(k => !k.revoked) } });
 });
 // Onboarding (screen 5): step 1 asks what to track; with ?q= it shows the in-between screen for that search; step 2 (after
 // keeping a landscape, ?l=<id>) connects the AI assistant.
@@ -811,11 +914,15 @@ app.get('/app/l/:id', needPage, (req, res) => {
   // ?kept=1: Free has just made this their free landscape (web/app.js), and the page says so once.
   dashPage(req, res, 'landscape', { followed, landscape, kept: !paid && req.query.kept === '1' });
 });
-// The AI app connected by sign-in, for Settings; Disconnect ends its access. One app at a time: a new one replaces it (A.dropConnections).
-function connectedApp(userId) {
-  const info = getDb().prepare("SELECT c.info FROM oauth_token t JOIN oauth_client c ON c.client_id = t.client_id WHERE t.user_id=? AND t.expires_at > datetime('now') ORDER BY t.created_at DESC LIMIT 1").pluck().get(userId);
-  try { return info ? JSON.parse(info).client_name || 'An app' : null; } catch { return 'An app'; }
+// The AI apps connected by sign-in, newest first (Free has one at a time, paid plans up to 3: A.makeRoom). Settings names
+// them all and its Disconnect ends every one; onboarding and the guide name the newest (connectedApp).
+function connectedApps(userId) {
+  const rows = getDb().prepare("SELECT c.info, max(t.created_at) AS at FROM oauth_token t JOIN oauth_client c ON c.client_id = t.client_id WHERE t.user_id=? AND t.expires_at > datetime('now') GROUP BY t.client_id ORDER BY at DESC").all(userId);
+  return rows.map(r => { try { return JSON.parse(r.info).client_name || 'An app'; } catch { return 'An app'; } });
 }
+const connectedApp = userId => connectedApps(userId)[0] || null;
+// "Claude", "Claude and Copilot", "Claude, Copilot and ChatGPT".
+const appsLabel = list => (list.length ? list.length === 1 ? list[0] : `${list.slice(0, -1).join(', ')} and ${list.at(-1)}` : null);
 // Onboarding's step 2 asks every few seconds whether the AI assistant has signed in yet (it does so in another tab).
 app.get('/api/connection', needUser, (req, res) => res.json({ app: connectedApp(req.user.id) }));
 app.delete('/api/connection', needUser, (req, res) => { A.dropConnections(req.user.id); res.json({ ok: true }); });
@@ -927,7 +1034,7 @@ app.get('/api/slide.png', needUser, (req, res) => {
   const o = { title: p ? slideTitle(p.title) : heading(area), url: (siteUrl(req) + creditPath(p ? { slug: req.query.slug } : { area })).replace(/^https?:\/\//, ''), day: creditDay(), theme: req.query.theme === 'dark' ? 'dark' : 'light' };
   let svg;
   if (req.query.kind === 'table') {
-    const ids = String(req.query.ids || '').split(',').filter(Boolean).slice(0, 8), by = new Map(L.programs.map(x => [String(x.id), x]));
+    const ids = String(req.query.ids || '').split(',').filter(Boolean).slice(0, 8), by = new Map(L.programs.flatMap(x => [[String(x.id), x], [String(x.id).replace(/ /g, '-'), x]]));   // links give a checked drug's id with hyphens
     const rows = ids.length ? ids.map(id => by.get(id)).filter(Boolean) : L.programs.slice(0, 8);
     const n = L.stats.programs, all = !ids.length || (rows.length === Math.min(8, n) && rows.every((r, i) => r === L.programs[i]));
     svg = tableSlideSvg(L, rows, { ...o, sub: all ? `The most advanced ${rows.length} of ${n} drugs, by stage, then next date` : `${rows.length} of ${n} drugs, as picked in the list` });
@@ -1030,7 +1137,7 @@ app.post('/api/areas/:id/check', needUser, async (req, res) => {
   res.end();
 });
 app.get('/api/keys', needUser, (req, res) => res.json({ keys: A.listApiKeys(req.user.id) }));
-app.post('/api/keys', needUser, (req, res) => res.json({ key: A.createApiKey(req.user.id) }));
+app.post('/api/keys', needUser, (req, res) => res.json({ key: A.createApiKey(req.user) }));
 app.delete('/api/keys/:id', needUser, (req, res) => { A.revokeApiKey(req.user.id, +req.params.id); res.json({ ok: true }); });
 
 // ---------- billing ----------
@@ -1055,7 +1162,10 @@ app.post('/billing/checkout', async (req, res) => {
 const checkoutPressed = (user, req, then = '') => {
   const ref = String(req.get('referer') || '').replace(/^https?:\/\/[^/]+/, '').slice(0, 120);
   A.logUsage(user.id, 'checkout', then ? `follow ${then}` : /^\/(auth|signin)/.test(ref) ? 'right after sign-in' : ref || 'direct');
+  track(user.id, 'checkout_started', { plan: /year/.test(req.body?.plan || req.query?.plan || '') ? 'year' : 'month', where: checkoutWhere(ref, then) });
 };
+// Where Choose Solo was pressed, for PostHog: the kind of page only (never which drug or search).
+const checkoutWhere = (ref, then) => (then ? 'follow' : /^\/(auth|signin)/.test(ref) ? 'after sign-in' : !ref ? 'direct' : ref.match(/^\/(?:app\/)?([a-z-]+)/)?.[1] || 'home');
 const followThen = v => (/^\/follow\?/.test(safeNext(v)) ? safeNext(v) : '');
 app.get('/billing/solo', async (req, res) => {
   const user = currentUser(req), then = followThen(req.query.follow);
@@ -1104,6 +1214,8 @@ const tokenOk = req => {
   return !!(t && given) && timingSafeEqual(digest(given), digest(t));
 };
 const isAdmin = req => tokenOk(req) || adminEmails().has(String(currentUser(req)?.email || '').toLowerCase());
+// The same pages as text for a Claude session (src/adminmcp.js): read only, its own token (ADMIN_READ_TOKEN), else Not found.
+app.post('/admin/mcp', handleAdminMcp);
 // The pages (src/admin.js): Today, People and one person, then Growth, Usage, Money, Health.
 for (const [path, page] of Object.entries(ADM.PAGES_BY_ROUTE))
   app.get(path, async (req, res) => {
@@ -1184,16 +1296,18 @@ app.use((req, res) => {
   notFound(req, res);
 });
 
+const gsc = () => dailySearchConsole(getDb()).then(r => r && console.log('search console', JSON.stringify(r))).catch(e => console.error('search console', e.message));
 // Emails (src/digest.js): every hour the welcome and big-news emails go to whoever is due, and on Mondays from 12:00 UTC
 // the Monday email. The hourly tick is safe to repeat: each email is logged per person.
 // Who receives them is set by DIGEST_TO (unset = nobody; a list of emails; or "all").
 setInterval(() => {
   if (process.env.DIGEST_TO)
-    runMail().then(r => (r.hello.sent || r.welcome.sent || r.news.sent || r.monday?.sent) && console.log('mail', JSON.stringify(r))).catch(e => console.error('mail', e.message));
+    runMail().then(r => (r.hello.sent || r.welcome.sent || r.news.sent || r.checkins.sent || r.monday?.sent) && console.log('mail', JSON.stringify(r))).catch(e => console.error('mail', e.message));
   // The weekly watch email to us (src/watch.js), whoever else gets email.
   runWatch().then(r => r.sent && console.log('watch', JSON.stringify(r))).catch(e => console.error('watch', e.message));
   try { V.pruneVisitors(); } catch (e) { console.error('prune visitors', e.message); }   // signed-out counts: 30 days
   try { pruneClients(); } catch (e) { console.error('prune apps', e.message); }   // connector apps registered and never used: 1 day
+  gsc();   // Google Search Console, once a day (src/searchconsole.js)
   alertJobs().then(s => s.length && console.log('job alerts', s.join(' '))).catch(e => console.error('job alerts', e.message));   // hourly job failures
   try { const k = ADM.endGifts(getDb()); if (k) console.log('solo gifts ended', k); } catch (e) { console.error('end gifts', e.message); }   // Solo given free: back to Free after its day
 }, 3600_000).unref();
@@ -1202,6 +1316,8 @@ setInterval(() => {
 process.on('unhandledRejection', e => console.error('unhandled', e?.stack || e));
 
 app.listen(PORT, () => {
+  // Accounts already marked as test (admin People): PostHog is told again at each start, so its test-user filter knows them.
+  for (const id of getDb().prepare('SELECT id FROM user WHERE test=1').pluck().all()) track(id, '$set', {}, { set: { test_account: true } });
   // Build now, a step at a time, what the first visitors would otherwise wait for: the suggestion table, the checked
   // landscapes and which trials each followed landscape, drug and company covers (the slow part of Home), and the country list
   // (src/country.js, about half a second) so the first visit after a restart does not wait for it.
@@ -1211,6 +1327,7 @@ app.listen(PORT, () => {
   setImmediate(next);
   // Every disease page's top 10, in a worker thread at an easy pace (src/diseasetop.js).
   // Tell Bing about every page once a week at most, a minute after a start (src/indexnow.js); only on the live site.
+  setTimeout(gsc, 120_000).unref();   // and two minutes after a start, so a deploy shows it the same day
   setTimeout(() => pingIndexNow(sitemapPaths).then(r => r && console.log('indexnow', r)).catch(e => console.error('indexnow', e.message)), 60_000).unref();
   startDiseaseTop().then(s => console.log(`disease lists: ${s.kept} in ${Math.round(s.ms / 1000)} s (${Math.round(s.cpu / 1000)} s of computer time)${s.errors ? `, ${s.errors} errors` : ''}`));
   console.log(`${BRAND} running on http://localhost:${PORT}  (Stripe: ${process.env.STRIPE_SECRET_KEY ? (B.liveMode() ? 'LIVE' : 'test mode') : 'not configured'}, email: ${process.env.RESEND_API_KEY ? 'Resend' : 'printed to log'})`);

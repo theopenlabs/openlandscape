@@ -4,6 +4,7 @@ import { icon, logo } from '../../web/icons.js';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { visitScript } from '../visits.js';
+import { posthogScript } from '../analytics.js';
 
 // Speed (phone pass, 15 Nov 2026): the stylesheet and scripts are asked for with their version in the address
 // (/static/app.js?v=1a2b3c4d), and src/server.js lets browsers keep a versioned file for a year without asking again. A deploy
@@ -16,11 +17,22 @@ const IMPORT_MAP = `<script type="importmap">${JSON.stringify({ imports: Object.
 const versioned = html => html.replace(/(src|href)="\/static\/(style\.css|ui\.js|app\.js|entity\.js|table\.js|icons\.js|guide\.js|admin\.js)"/g, (m, a, f) => `${a}="${vurl(f)}"`);
 
 export const BRAND = process.env.BRAND || 'OpenLandscape';
+// Titles in the words people and AI tools search with (step 20): "Obesity drug pipeline 2026: 96 drugs by phase". Google shows
+// about 60 characters, so the brand goes on only when it still fits. `yearOf`: the data's year, so titles roll over by themselves.
+export const searchTitle = t => (`${t} | ${BRAND}`.length <= 60 ? `${t} | ${BRAND}` : t);
+export const yearOf = date => String(date || new Date().toISOString()).slice(0, 4);
 export const REPO = process.env.REPO_URL || '';
 const CONTACT = process.env.CONTACT_EMAIL || '';
 export const LOGO = logo();
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 export const prettyDate = d => (d ? `${+d.slice(8, 10)} ${MONTHS[+d.slice(5, 7) - 1]} ${d.slice(0, 4)}` : '');
+// Google result wording (26 Nov): the data's month in a title ("Nov 2026"), and the day without the year in a description
+// ("17 Nov"), so both read as fresh and roll over by themselves.
+export const monthOf = d => { const t = String(d || new Date().toISOString()); return `${MONTHS[+t.slice(5, 7) - 1]} ${t.slice(0, 4)}`; };
+export const dayOf = d => (d ? `${+d.slice(8, 10)} ${MONTHS[+d.slice(5, 7) - 1]}` : '');
+// "10 approved, 3 filed, 31 in Phase 3, 57 in Phase 2": a list's drugs by stage, from its by_phase counts, furthest first.
+export const stageCounts = byPhase => { const by = l => byPhase?.find(b => b.level === l)?.count || 0;
+  return [[5, 'approved'], [4, 'filed'], [3, 'in Phase 3'], [2, 'in Phase 2'], [1, 'in Phase 1']].filter(([l]) => by(l)).map(([l, w]) => `${by(l).toLocaleString('en-US')} ${w}`).join(', '); };
 
 // The first time a public page shows inside the dashboard's frame (right after signing up from it), one line says where things
 // went. A cookie keeps it from coming back (screen 5, decision 8).
@@ -59,7 +71,7 @@ export function layout({ title, body, user, desc = '', active = '', noindex = fa
 ${IMPORT_MAP}<link rel="modulepreload" href="/static/icons.js"><link rel="stylesheet" href="/static/style.css"></head><body>
 ${side ? `<div class="app framed">${side}<div class="main">${FRAME_HINT}${body}</div></div>` : `${body.includes('class="app"') || bare ? '' : nav(user, active)}
 ${body}`}
-<script type="module" src="/static/ui.js"></script>${visitScript(!!user)}
+<script type="module" src="/static/ui.js"></script>${visitScript(!!user)}${posthogScript(user)}
 </body></html>`);
 }
 
@@ -88,16 +100,16 @@ const siteHome = () => (process.env.DASHBOARD_URL && process.env.PUBLIC_URL ? pr
 
 // Public top bar. Below 820 wide the links move into the sheet behind "Menu". On the sign-in page (`active` 'signin') "Sign in" is left out.
 function nav(user, active) {
-  const links = [['/landscapes', 'Landscapes', 'land'], ['/connect', 'Connect your AI', 'connect'], ['/pricing', 'Pricing', 'pricing']];
+  const links = [['/landscapes', 'Landscapes', 'land'], ['/connect', 'MCP', 'connect'], ['/pricing', 'Pricing', 'pricing']];
   const a = ([href, label, key]) => `<a href="${href}"${active === key ? ' class="on" aria-current="page"' : ''}>${label}</a>`;
   return `<header class="nav"><div class="wrap">
 <a class="logo" href="${esc(siteHome())}">${LOGO}${BRAND}</a>
 <nav class="links" aria-label="Main">${links.map(a).join('')}</nav>
-<div class="right">${REPO ? `<a class="gh" href="${esc(REPO)}" aria-label="GitHub">${GH}</a>` : `<span class="gh" tabindex="0" role="img" aria-label="GitHub" data-tip="Open source. The GitHub link comes at launch">${GH}</span>`}${user ? `<i class="div" aria-hidden="true"></i><a class="btn sm" href="/app">Home</a>` : active === 'signin' ? '' : `<i class="div" aria-hidden="true"></i><a class="signin" href="/signin">Sign in${icon('arrowUpRight', 16)}</a>`}</div>
+<div class="right">${REPO ? `<a class="gh" href="${esc(REPO)}" aria-label="GitHub">${GH}</a>` : `<span class="gh" tabindex="0" role="img" aria-label="GitHub" data-tip="Open source. The GitHub link comes at launch">${GH}</span>`}${user ? `<i class="div" aria-hidden="true"></i><a class="btn sm" href="/app">Home</a>` : active === 'signin' ? '' : `<i class="div" aria-hidden="true"></i><a class="signin" href="/signin" rel="nofollow">Sign in${icon('arrowUpRight', 16)}</a>`}</div>
 ${menuButton('navsheet')}
 </div>
 <div class="sheet" id="navsheet"><nav class="grp" aria-label="Main">${links.map(a).join('')}${REPO ? `<a href="${esc(REPO)}">GitHub</a>` : ''}</nav>
-${user ? `<div class="grp"><a href="/app">Home</a></div>` : active === 'signin' ? '' : `<div class="grp"><a href="/signin">Sign in</a></div>`}</div>
+${user ? `<div class="grp"><a href="/app">Home</a></div>` : active === 'signin' ? '' : `<div class="grp"><a href="/signin" rel="nofollow">Sign in</a></div>`}</div>
 </header>`;
 }
 
@@ -113,7 +125,7 @@ export function footer(extra = '') {
   const col = (h, links) => `<nav class="fcol" aria-label="${h}"><h2>${h}</h2>${links.map(([href, t]) => `<a href="${esc(href)}">${t}</a>`).join('')}</nav>`;
   return `<footer class="site"><div class="wrap">
 <div class="fbrand"><a class="logo" href="${esc(siteHome())}">${LOGO}${BRAND}</a><p>Data from ClinicalTrials.gov, the EU trials register, FDA, EMA and SEC filings.</p></div>
-${col('Product', [['/landscapes', 'Landscapes'], ['/diseases', 'All diseases'], ['/connect', 'Connect your AI'], ['/pricing', 'Pricing'], ['/how-we-check', 'How we check']])}
+${col('Product', [['/landscapes', 'Landscapes'], ['/diseases', 'All diseases'], ['/connect', 'MCP'], ['/pricing', 'Pricing'], ['/how-we-check', 'How we check'], ['/alternatives', 'Compared with Citeline']])}
 ${col('Landscapes', SHOWCASE_LINKS.map(([s, t]) => ['/landscapes/' + s, t]))}
 ${col('Company', [...(REPO ? [[REPO, 'GitHub']] : []), ...(CONTACT ? [[`mailto:${CONTACT}?subject=Wrong%20row`, 'Report a wrong row']] : []), ['/about', 'About'], ['/ai', 'For AI tools'], ['/talk', 'Talk to us'], ['/privacy', 'Privacy'], ['/terms', 'Terms']])}
 <div class="fbar"><p class="fcopy">© ${new Date().getFullYear()} ${BRAND}<span class="dot" aria-hidden="true">·</span>${REPO ? `<a class="fgh" href="${esc(REPO)}">${GH}Open source on GitHub</a>` : `<span class="fgh">${GH}Open source</span>`}</p>${themeSwitch()}</div>

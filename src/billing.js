@@ -5,6 +5,7 @@
 import Stripe from 'stripe';
 import { getDb } from './db.js';
 import { sendAdminMail } from './mail.js';
+import { track } from './analytics.js';
 
 // plan: what the user's account becomes. soon: not sold yet (Pricing shows Team as coming soon).
 export const PLANS = {
@@ -130,7 +131,10 @@ export async function handleWebhook(rawBody, signature, onCheckout = () => {}) {
   // A bank payment that clears later arrives as async_payment_succeeded; until then the checkout is 'unpaid' (no Solo).
   if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') { const r = recordCheckout(o); onCheckout(r, o); await afterPaid(o, r); }
   if (event.type === 'customer.subscription.deleted' || (event.type === 'customer.subscription.updated' && ENDED.has(o.status))) {
+    // Only accounts still on a paid plan: Stripe re-sends messages, and a repeat must not count a second plan_ended.
+    const ids = getDb().prepare("SELECT id FROM user WHERE stripe_customer=? AND plan!='free'").pluck().all(o.customer);
     getDb().prepare("UPDATE user SET plan='free' WHERE stripe_customer=?").run(o.customer);
+    for (const id of ids) track(id, 'plan_ended', { why: o.status || 'cancelled' }, { set: { plan: 'free' } });
     noteTrouble(event, 'ended', o, `Solo ended for {email} (${o.status || 'cancelled'}). The account is back on Free.`);
   } else if (event.type === 'customer.subscription.updated' && o.status === 'active') {
     // The plan from the subscription as it is now, not as this message says: Stripe re-sends late messages, and an old

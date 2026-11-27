@@ -35,6 +35,9 @@ const ext = (url, label, cls = '') => `<a href="${esc(url)}" target="_blank" rel
 // keep theirs); a company drops only its legal ending ("Alpha Cognition, Inc" reads "Alpha Cognition"). The full name stays
 // in the cell's title and on the company's page.
 export const drugName = n => { const t = String(n ?? ''); return t ? t[0].toUpperCase() + t.slice(1) : t; };
+// A drug's address (step 20): a checked drug's spaces become hyphens ("/drugs/datopotamab-deruxtecan"); the page answers both
+// and sends the old spaced form here. Unchecked rows ("auto:…") keep theirs: they are not listed for search engines.
+export const drugPath = id => `/drugs/${encodeURIComponent(/^auto:/.test(String(id)) ? String(id) : String(id).replace(/ /g, '-'))}`;
 const LEGAL = /(?:,?\s+Co\.?\s*,?\s*Ltd\.?|,?\s+(?:Inc\.?|LLC|L\.L\.C\.|Ltd\.?|GmbH|AG)|,\s+Co\.)$/i;
 export const companyShort = n => { let t = String(n ?? '').trim(), u; while ((u = t.replace(LEGAL, '').trim()) !== t && u) t = u; return t; };
 // The opened row's "How it works": the first part of the plain line ("A short strand of RNA that switches off one gene").
@@ -135,7 +138,7 @@ export function rowsHTML(programs, { details = true, area = '', own = '' } = {})
     const cos = String(p.company || '').split(' · ').filter(Boolean);
     const coRow = !own && cos.length > 1 ? `${esc(companyShort(cos[0]))} <span class="plus">+${cos.length - 1}</span>` : null;   // in the row: the first company, then "+1"
     const co1 = esc(companyShort(p.company));
-    const company = own ? esc(partners) : p.company_ids && p.company_ids.length === 1 ? `<a class="plainlink" href="/companies/${encodeURIComponent(p.company_ids[0])}">${co1}</a>` : !p.curated && p.company ? `<a class="plainlink" href="/companies/${encodeURIComponent(p.company)}">${co1}</a>` : co1;
+    const company = own ? esc(partners) : p.company_ids && p.company_ids.length === 1 ? `<a class="plainlink" href="/companies/${encodeURIComponent(p.company_ids[0])}">${co1}</a>` : !p.curated && cos.length === 1 ? `<a class="plainlink" href="/companies/${encodeURIComponent(p.company)}">${co1}</a>` : co1;   // a shared drug's "A · B" has no page of its own (Google found 8 such 404s)
     const mech = ex.name ? `${ex.tip ? `<span class="tip" tabindex="0" data-tip="${esc(ex.tip)}">${ex.short}</span>` : ex.short}${ex.unconfirmed}` : '<span class="none">—</span>';
     const term = stageTerm(p.phase.label);
     // An approval or filing outside the US says where, in the row. Every region, each linked to its source, is in the opened row.
@@ -145,7 +148,7 @@ export function rowsHTML(programs, { details = true, area = '', own = '' } = {})
       ? `<button class="rowbtn" type="button" data-toggle="${i}" aria-expanded="false" aria-label="Details for ${esc(p.drug)}">${icon('chevron', 16)}</button>`
       : ext(p.lead_trial.url, n > 1 ? `${n} trials` : '1 trial');
     h += `<tr data-f="${esc(filters)}" data-q="${esc(hay)}" data-i="${i}" data-lv="${p.phase.level}">
-<td><div class="drug" title="${esc(p.drug)}"><a class="plainlink" href="/drugs/${encodeURIComponent(p.id)}">${esc(drugName(p.drug))}</a>${p.checked ? '' : UNCHECKED}</div></td>
+<td><div class="drug" title="${esc(p.drug)}"><a class="plainlink" href="${drugPath(p.id)}">${esc(drugName(p.drug))}</a>${p.checked ? '' : UNCHECKED}</div></td>
 <td><div class="mech">${mech}</div></td>
 <td><div class="co" title="${esc(p.company)}">${coRow || company}<span class="fin">${fin ? ` · ${fin}` : ''}</span></div></td>
 <td class="ph">${meter(p.phase.level)}<span class="st"${term ? ` data-tip="${esc(term[1])}"` : ''}>${ext(p.phase.source, esc(stage))}${abroad}</span></td>
@@ -160,7 +163,7 @@ export function rowsHTML(programs, { details = true, area = '', own = '' } = {})
         also.length && ['Also tested for', `${esc(also.slice(0, 2).join(', '))}${also.length > 2 ? ` <span class="g">and ${also.length - 2} more</span>` : ''}`],
       ].filter(Boolean);
       h += facts.map(([k, v]) => `<tr class="detail" data-detail="${i}" hidden><td>${k}</td><td colspan="5">${v}</td></tr>`).join('')
-        + `<tr class="detail last" data-detail="${i}" hidden><td></td><td colspan="5"><a class="godrug" href="/drugs/${encodeURIComponent(p.id)}">Open drug page${icon('arrow', 14)}</a></td></tr>`;
+        + `<tr class="detail last" data-detail="${i}" hidden><td></td><td colspan="5"><a class="godrug" href="${drugPath(p.id)}">Open drug page${icon('arrow', 14)}</a></td></tr>`;
     }
   });
   return h + '</tbody>';
@@ -378,7 +381,7 @@ export const limitBox = n => {
 // `solo`: where Choose Solo goes. `free`: { text, btn, href, go } (go: the link opens the sign-in form in the same box).
 export const followChoiceHTML = ({ name, solo, free, signin = '', dialog = true }) => {
   const ticks = l => `<ul>${l.map(t => `<li>${icon('check', 16)}<span>${t}</span></li>`).join('')}</ul>`;
-  return `<div class="fchoice"><h1${dialog ? ' id="signbox-t"' : ''}>Follow ${esc(name)}</h1>
+  return `<div class="fchoice">${dialog ? `<h2 class="boxt" id="signbox-t">Follow ${esc(name)}</h2>` : `<h1>Follow ${esc(name)}</h1>`}
 <p class="lede">Following is part of Solo: you see every change to ${esc(name)} the day it happens.</p>
 <div class="fplans">
 <div class="fplan fsolo"><p class="nm">Solo</p><p class="pr"><b>$49</b><span>a month, excl. VAT</span></p>
@@ -417,7 +420,7 @@ export function openFollowBox({ name, follow }) {
 export async function openSwapBox({ name, follow }) {
   const r = await fetch('/api/follow').then(x => x.json()).catch(() => ({ followed: [] }));
   const n = k => (k ? `${k} ${k === 1 ? 'change' : 'changes'} in 14 days` : 'No changes in 14 days');
-  const d = showBox(`<div class="fchoice"><h1 id="signbox-t">Follow ${esc(name)}</h1>
+  const d = showBox(`<div class="fchoice"><h2 class="boxt" id="signbox-t">Follow ${esc(name)}</h2>
 <p class="lede">You follow ${r.followed.length}, the most on Solo. Unfollow one to make room: ${esc(name)} is followed in its place.</p>
 <ul class="swap">${r.followed.map(f => `<li>${icon(f.kind === 'drug' ? 'pill' : 'landscape', 18)}<span class="nm2"><b>${esc(f.name)}</b><span>${n(f.n)}</span></span><button class="btn sm" type="button" data-swap="${f.id}">Unfollow</button></li>`).join('')}</ul>
 <p class="team">Need more than 5? Team follows 10 each and is coming soon. <a href="/pricing">Join the waitlist</a></p></div>`);

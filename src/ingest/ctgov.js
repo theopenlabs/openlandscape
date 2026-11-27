@@ -12,7 +12,7 @@ import { getDb, meta } from '../db.js';
 const RAW = new URL('../../data/raw/ctgov/', import.meta.url).pathname;
 const SINCE = process.env.CTGOV_SINCE || '2021-01-01';
 const QUERY = `AREA[LeadSponsorClass]INDUSTRY AND AREA[StudyType]INTERVENTIONAL AND (AREA[InterventionType]DRUG OR AREA[InterventionType]BIOLOGICAL OR AREA[InterventionType]COMBINATION_PRODUCT) AND (AREA[Phase]PHASE1 OR AREA[Phase]PHASE2 OR AREA[Phase]PHASE3 OR AREA[Phase]PHASE4) AND AREA[LastUpdatePostDate]RANGE[${SINCE},MAX]`;
-export const FIELDS = 'NCTId,BriefTitle,OverallStatus,Phase,StartDate,PrimaryCompletionDate,CompletionDate,Condition,Keyword,InterventionType,InterventionName,InterventionOtherName,InterventionDescription,BriefSummary,LeadSponsorName,LeadSponsorClass,CollaboratorName,LocationCountry,LocationFacility,LocationCity,EnrollmentCount,LastUpdatePostDate,OrgStudyId,SecondaryId,SecondaryIdType,SecondaryIdDomain,ArmGroupLabel,ArmGroupType,ArmGroupInterventionName,ConditionMeshTerm,ConditionAncestorTerm';
+export const FIELDS = 'NCTId,BriefTitle,Acronym,OverallStatus,Phase,StartDate,PrimaryCompletionDate,CompletionDate,Condition,Keyword,InterventionType,InterventionName,InterventionOtherName,InterventionDescription,BriefSummary,LeadSponsorName,LeadSponsorClass,CollaboratorName,LocationCountry,LocationFacility,LocationCity,EnrollmentCount,LastUpdatePostDate,OrgStudyId,SecondaryId,SecondaryIdType,SecondaryIdDomain,ArmGroupLabel,ArmGroupType,ArmGroupInterventionName,ConditionMeshTerm,ConditionAncestorTerm';
 
 async function fetchAll() {
   mkdirSync(RAW, { recursive: true });
@@ -69,6 +69,7 @@ export function toRow(s) {
       n_sites: locs.length, last_update: st.lastUpdatePostDateStruct?.date,
       summary: p.descriptionModule?.briefSummary || null,   // the sponsor's own summary, quoted on drug pages
       org_study_id: id.orgStudyIdInfo?.id || null,           // the sponsor's protocol code, used to match other registries
+      acronym: id.acronym || null,                           // the trial's own name ("VANQUISH 1"), shown after the title when the title leaves it out
       secondary_ids: JSON.stringify((id.secondaryIdInfos || []).map(x => ({ id: x.id, type: x.type || null, domain: x.domain || null }))),
     },
     interventions: (p.armsInterventionsModule?.interventions || []).map(i => ({ type: i.type, name: i.name, other_names: JSON.stringify(i.otherNames || []), description: i.description || null })),
@@ -150,14 +151,14 @@ async function fetchArms() {
 
 export function loadRows(rows) {
   const db = getDb();
-  const insT = db.prepare(`INSERT OR REPLACE INTO trial (nct,title,status,phase,phase_label,start_date,primary_completion,completion,enrollment,sponsor,sponsor_class,collaborators,conditions,keywords,countries,n_sites,last_update,summary,org_study_id,secondary_ids)
-    VALUES (@nct,@title,@status,@phase,@phase_label,@start_date,@primary_completion,@completion,@enrollment,@sponsor,@sponsor_class,@collaborators,@conditions,@keywords,@countries,@n_sites,@last_update,@summary,@org_study_id,@secondary_ids)`);
+  const insT = db.prepare(`INSERT OR REPLACE INTO trial (nct,title,status,phase,phase_label,start_date,primary_completion,completion,enrollment,sponsor,sponsor_class,collaborators,conditions,keywords,countries,n_sites,last_update,summary,org_study_id,secondary_ids,acronym)
+    VALUES (@nct,@title,@status,@phase,@phase_label,@start_date,@primary_completion,@completion,@enrollment,@sponsor,@sponsor_class,@collaborators,@conditions,@keywords,@countries,@n_sites,@last_update,@summary,@org_study_id,@secondary_ids,@acronym)`);
   const delI = db.prepare('DELETE FROM intervention WHERE nct=?'), delS = db.prepare('DELETE FROM site WHERE nct=?');
   const insI = db.prepare('INSERT INTO intervention (nct,type,name,other_names,description) VALUES (?,?,?,?,?)'), insS = db.prepare('INSERT INTO site VALUES (?,?,?,?)');
   const saveArms = armSaver(db), saveMesh = meshSaver(db);
   db.transaction(() => {
     for (const r of rows) {
-      insT.run({ summary: null, org_study_id: null, secondary_ids: '[]', ...r.trial }); delI.run(r.trial.nct); delS.run(r.trial.nct);
+      insT.run({ summary: null, org_study_id: null, secondary_ids: '[]', acronym: null, ...r.trial }); delI.run(r.trial.nct); delS.run(r.trial.nct);
       for (const i of r.interventions) insI.run(r.trial.nct, i.type, i.name, i.other_names, i.description ?? null);
       for (const s of r.sites) insS.run(r.trial.nct, s.facility, s.city, s.country);
       saveArms(r.trial.nct, r.arms);

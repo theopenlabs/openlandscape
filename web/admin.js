@@ -1,9 +1,10 @@
-// The admin pages' small interactions (src/admin.js). Growth: a step of the strip shows only the new people who reached it;
-// a row of "Where they came from" opens to show who came from there. Without scripts every row shows and nothing opens.
-const steps = document.querySelectorAll('.path .ps.pick');
-const bar = document.querySelector('.adm .filter');
+// The admin pages' small interactions (src/admin.js). Growth: a step of the funnel at the top shows only the new people who reached it;
+// the trend's four numbers switch the chart, and pointing at a day shows it next to the same day of the period before; tabs inside a
+// card switch what it shows. Without scripts the chart shows visits and each card its first tab.
+const steps = document.querySelectorAll('.g4-col.pick');
+const bar = document.querySelector('.g3-filter');
 if (steps.length && bar) {
-  const rows = document.querySelectorAll('table.ppl tr[data-s]'), none = document.querySelector('.adm .nothing.none');
+  const rows = document.querySelectorAll('.g3-people li[data-s]'), none = document.querySelector('.g3-empty');
   const pick = el => {
     const on = el && el.getAttribute('aria-pressed') !== 'true', i = el ? +el.dataset.step : 0;
     let shown = 0;
@@ -11,19 +12,41 @@ if (steps.length && bar) {
     rows.forEach(r => { const ok = !on || i === 1 || r.dataset.s[i - 2] === '1'; r.hidden = !ok; if (ok) shown++; });
     bar.hidden = !on;
     if (none) none.hidden = shown > 0;
-    if (on) { bar.querySelector('[data-fname]').textContent = el.querySelector('.k').textContent; document.getElementById('new').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+    if (on) { bar.querySelector('[data-fname]').textContent = el.querySelector('.g4-k').textContent; document.getElementById('new').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
   };
   steps.forEach(s => {
     s.addEventListener('click', () => pick(s));
     s.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(s); } });
   });
-  bar.querySelector('[data-fclear]').addEventListener('click', e => { e.preventDefault(); const on = document.querySelector('.path .ps[aria-pressed="true"]'); if (on) pick(on); });
+  bar.querySelector('[data-fclear]').addEventListener('click', e => { e.preventDefault(); const on = document.querySelector('.g4-col[aria-pressed="true"]'); if (on) pick(on); });
 }
-document.querySelectorAll('.adm tr.drow').forEach(r => {
-  r.tabIndex = 0; r.setAttribute('role', 'button'); r.setAttribute('aria-expanded', 'false');
-  const toggle = () => { const d = r.nextElementSibling, open = d.hidden; d.hidden = !open; r.classList.toggle('open', open); r.setAttribute('aria-expanded', String(open)); };
-  r.addEventListener('click', e => { if (!e.target.closest('a')) toggle(); });
-  r.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+const trendData = document.getElementById('trend-data');
+if (trendData) {
+  const data = JSON.parse(trendData.textContent), days = JSON.parse(document.getElementById('trend-days').textContent);
+  const kpis = document.querySelectorAll('.g3-kpi'), charts = document.querySelectorAll('.g3-chart [data-series]'), tip = document.querySelector('.g3-tip'), hits = document.querySelectorAll('.g3-hits span');
+  let cur = 'visits';
+  kpis.forEach(b => b.addEventListener('click', () => {
+    cur = b.dataset.series;
+    kpis.forEach(k => k.setAttribute('aria-selected', String(k === b)));
+    charts.forEach(c => c.toggleAttribute('hidden', c.dataset.series !== cur));   // an <svg> has no .hidden
+  }));
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  hits.forEach(h => {
+    h.addEventListener('mouseenter', () => {
+      const i = +h.dataset.i, d = data[cur];
+      if (!d) return;
+      tip.innerHTML = `<b>${esc(days.now[i])}: ${esc(d.now[i])}</b><span>${esc(days.last[i])}: ${esc(d.last[i])}</span><span>${esc(d.label)}</span>`;
+      tip.style.left = Math.min(92, Math.max(8, (i / Math.max(1, hits.length - 1)) * 100)) + '%'; tip.hidden = false;
+    });
+    h.addEventListener('mouseleave', () => { tip.hidden = true; });
+  });
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('.g3-tabs [data-tab]');
+  if (!b) return;
+  const name = b.dataset.tabs;
+  document.querySelectorAll(`[data-tabs="${name}"]`).forEach(x => x.setAttribute('aria-selected', String(x === b)));
+  document.querySelectorAll(`[data-pane^="${name}:"]`).forEach(p => { p.hidden = p.dataset.pane !== `${name}:${b.dataset.tab}`; });
 });
 // Today's "⋯" menus: Add a note opens the row's note field; a click elsewhere or Escape closes an open menu.
 document.addEventListener('click', e => {

@@ -112,10 +112,19 @@ You sign in with your OpenLandscape account (OAuth) the first time; a free accou
   claude mcp add --transport http openlandscape https://openlandscape.app/mcp
   ```
 
-- **Cursor:** add to `~/.cursor/mcp.json`:
+- **Cursor** or **VS Code:** one click,
+  [![Add to Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=openlandscape&config=eyJ1cmwiOiJodHRwczovL29wZW5sYW5kc2NhcGUuYXBwL21jcCJ9)
+  [![Add to VS Code](https://img.shields.io/badge/VS_Code-Add_OpenLandscape-0098FF?logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=openlandscape&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fopenlandscape.app%2Fmcp%22%7D),
+  or by hand: add to `~/.cursor/mcp.json`:
 
   ```json
   { "mcpServers": { "openlandscape": { "url": "https://openlandscape.app/mcp" } } }
+  ```
+
+- **Codex:**
+
+  ```bash
+  codex mcp add openlandscape --url https://openlandscape.app/mcp
   ```
 
 - **Gemini CLI:** add to `~/.gemini/settings.json`, restart, and type `/mcp` to check:
@@ -125,6 +134,10 @@ You sign in with your OpenLandscape account (OAuth) the first time; a free accou
   ```
 
 - **ChatGPT** and other apps: step-by-step on [openlandscape.app/connect](https://openlandscape.app/connect).
+
+Listed in the [official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=openlandscape) as
+`io.github.theopenlabs/openlandscape`, and on Glama:
+[![OpenLandscape MCP connector](https://glama.ai/mcp/connectors/io.github.theopenlabs/openlandscape/badges/score.svg)](https://glama.ai/mcp/connectors/io.github.theopenlabs/openlandscape)
 
 Then ask, for example: *"Map every amylin drug in Phase 2 or later, with next milestones."*
 

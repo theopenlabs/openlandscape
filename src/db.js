@@ -250,10 +250,16 @@ CREATE INDEX IF NOT EXISTS ix_mail_log ON mail_log(user_id, kind, day);
 -- ref: the site that sent them (host only, empty for our own pages or none); device: phone | tablet | computer.
 CREATE TABLE IF NOT EXISTS page_view (id INTEGER PRIMARY KEY, day TEXT, path TEXT, ref TEXT, utm TEXT, device TEXT, visitor TEXT, signed_in INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ix_page_view ON page_view(day);
+-- Growth finds each visit's first page and first outside site (day + visitor, earliest id); without this it reads the whole day per visitor.
+CREATE INDEX IF NOT EXISTS ix_page_view_visit ON page_view(day, visitor);
 -- Each step of the hourly job (src/jobrun.js): whether it worked. ok: 1 worked, 0 failed.
 -- mailed: the website's hourly timer has looked at it (src/jobrun.js alertJobs).
 CREATE TABLE IF NOT EXISTS job_run (id INTEGER PRIMARY KEY, name TEXT, started_at TEXT, finished_at TEXT, ok INTEGER, code INTEGER, mailed INTEGER);
 CREATE INDEX IF NOT EXISTS ix_job_run ON job_run(name, id);
+-- Google Search Console (src/searchconsole.js), the last 60 days, replaced once a day. position: Google's average (1 = top).
+-- gsc_row: each day's search words (kind query) and pages (kind page).
+CREATE TABLE IF NOT EXISTS gsc_day (day TEXT PRIMARY KEY, clicks INTEGER, impressions INTEGER, position REAL);
+CREATE TABLE IF NOT EXISTS gsc_row (day TEXT, kind TEXT, key TEXT, clicks INTEGER, impressions INTEGER, position REAL, PRIMARY KEY (day, kind, key));
 -- Payment trouble from Stripe (src/billing.js): kind payment_failed | cancel_planned | ended. done_at: the admin has dealt with it.
 CREATE TABLE IF NOT EXISTS billing_event (id INTEGER PRIMARY KEY, kind TEXT, email TEXT, customer TEXT, amount INTEGER, currency TEXT,
   detail TEXT, stripe_id TEXT UNIQUE, at TEXT DEFAULT (datetime('now')), done_at TEXT, done_note TEXT);
@@ -262,6 +268,9 @@ CREATE TABLE IF NOT EXISTS billing_event (id INTEGER PRIMARY KEY, kind TEXT, ema
 CREATE TABLE IF NOT EXISTS mail_fail (id INTEGER PRIMARY KEY, at TEXT DEFAULT (datetime('now')), user_id INTEGER, email TEXT, kind TEXT, subject TEXT, error TEXT);
 -- People the admin has followed up from the admin dashboard's Today (src/admin.js): kind checkout (left at checkout) | allowance (near the
 -- free drug allowance). The row comes back only when it happens again after done_at.
+-- The days each account was seen (src/auth.js markSeen): user.last_seen keeps only the latest time, so "did they come back after
+-- that email" could not be told once they came again (23 Nov 2026).
+CREATE TABLE IF NOT EXISTS seen_day (user_id INTEGER, day TEXT, PRIMARY KEY (user_id, day));
 CREATE TABLE IF NOT EXISTS follow_up (id INTEGER PRIMARY KEY, user_id INTEGER, kind TEXT, done_at TEXT DEFAULT (datetime('now')), note TEXT);
 -- Accounts deleted from the admin dashboard (src/admin.js deleteAccount): only that one was deleted, when and by whom. No email, nothing else.
 CREATE TABLE IF NOT EXISTS deleted_account (user_id INTEGER, deleted_at TEXT DEFAULT (datetime('now')), by TEXT);
@@ -272,6 +281,10 @@ export function getDb() {
   if (db) return db;
   mkdirSync(dirname(DB_PATH), { recursive: true });
   db = new Database(DB_PATH);
+  // Every transaction takes the write lock when it begins (20 Nov 2026). One that reads first and writes later is stopped by
+  // SQLite ("database is locked", with no waiting) if the live site writes in between; that stopped a deploy's regroup.
+  const transaction = db.transaction.bind(db);
+  db.transaction = fn => transaction(fn).immediate;
   db.exec(SCHEMA);
   migrate(db);
   return db;
@@ -298,7 +311,8 @@ const COLUMNS = {
     parent_id: 'TEXT' },                 // hand-checked owner (seed companyParents); matching treats the two as one company
   trial: { summary: 'TEXT',               // sponsor's brief summary from ClinicalTrials.gov
     org_study_id: 'TEXT',                 // sponsor's protocol code ("NN9838-4975")
-    secondary_ids: 'TEXT' },              // JSON [{id, type, domain}]: EudraCT, EU CT, WHO UTN, other registries' numbers
+    secondary_ids: 'TEXT',                // JSON [{id, type, domain}]: EudraCT, EU CT, WHO UTN, other registries' numbers
+    acronym: 'TEXT' },                    // the trial's own name ("VANQUISH 1")
   intervention: { description: 'TEXT' }, // sponsor's description of the drug or treatment arm
   fda_approval: { epc: 'TEXT' },          // FDA established pharmacologic class(es) from openFDA, "; "-joined
   // drug_alias.kind: canonical | code | name | brand | inn | chinese | japanese | salt | eu_substance | unii
@@ -319,12 +333,20 @@ const COLUMNS = {
   // A follow is a landscape (kind empty: its search words in `query`), or one drug or company (kind 'drug' | 'company',
   // ref = its id, query = its name: Home finds its changes by name, as the company page lists its drugs).
   saved_landscape: { kind: 'TEXT', ref: 'TEXT' },
+  // An AI app's lookup: why the person asked, in the AI's words (user_intent; every app but ChatGPT, 21 Nov 2026).
+  usage: { intent: 'TEXT' },
+  // When the person first approved this app; kept through key renewals (created_at is the latest renewal).
+  oauth_token: { connected_at: 'TEXT' },
 };
 function migrate(db) {
   for (const [table, cols] of Object.entries(COLUMNS)) {
     const have = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name));
     for (const [col, type] of Object.entries(cols)) if (!have.has(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
   }
+  // seen_day starts with the days already known: each day an account did something (usage) and the last day it was seen. Once.
+  if (!db.prepare("SELECT 1 FROM meta WHERE k='seen_day_filled'").get()) db.exec(`INSERT OR IGNORE INTO seen_day SELECT user_id, date(at) FROM usage WHERE user_id IS NOT NULL AND at IS NOT NULL;
+    INSERT OR IGNORE INTO seen_day SELECT id, date(last_seen) FROM user WHERE last_seen IS NOT NULL;
+    INSERT OR IGNORE INTO meta (k, v) VALUES ('seen_day_filled', date('now'))`);
 }
 
 export const meta = {

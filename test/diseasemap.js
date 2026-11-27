@@ -79,12 +79,14 @@ ok(mid && huge && tiny && none, `pages of each size: ${mid}, ${huge}, ${tiny}, $
   ok(!L.late || (L.programs.find(p => p.id === L.late.id)?.phase.level >= 3 && L.programs.find(p => p.id === L.late.id)?.phase.level < 5), `${mid}: the next Phase 3 result is a Phase 3 or filed drug: ${L.late?.drug}`);
   const b = breakdown(mid), html = diseasePage(b, { updated: dataDates().trials, list: diseaseSummary(L) });
   ok(rowsOf(html) === DISEASE_TOP, `${mid} signed out: the top ${DISEASE_TOP} rows (${rowsOf(html)})`);
-  ok(html.includes(`See all ${L.stats.programs} drugs`) && html.includes(`href="/signin?next=${encodeURIComponent(`/diseases/${mid}`)}"`), `${mid} signed out: "See all ${L.stats.programs} drugs", and sign-in comes back to the page`);
+  ok(html.includes(`See all ${L.stats.programs} drugs`) && html.includes(`href="/signin?all=1&amp;next=${encodeURIComponent(`/diseases/${mid}`)}"`), `${mid} signed out: "See all ${L.stats.programs} drugs", and sign-in comes back to the page`);
   ok(!html.includes('Search ' + b.name + '<') && !html.includes('Open in Search'), `${mid} signed out: no Search button`);
   ok(html.includes(`<span class="count">${L.stats.programs}</span>`) && html.includes(`<div class="v">${L.stats.programs}</div>`) && html.includes('class="stats four"'), `${mid}: the Drugs number is the list's own count, in four number boxes`);
-  const shown = plainName(b.name) || b.name, top3 = L.programs.slice(0, 3).map(p => p.drug);
-  ok(html.includes(`<title>${shown} drugs: pipeline and trials | OpenLandscape</title>`), `${mid}: the title is "${shown} drugs: pipeline and trials"`);
-  ok(top3.every(n => html.includes(`content="${L.stats.programs} drugs in ${b.active} active ${shown} trials, in development first: `) && html.match(/<meta name="description" content="([^"]*)"/)[1].includes(n.replace(/&/g, '&amp;'))), `${mid}: the description has the count and the first 3 drugs: ${top3.join(', ')}`);
+  const shown = plainName(b.name) || b.name, MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const want = `${shown}: ${L.stats.programs} drugs in trials, ${MON[+dataDates().trials.slice(5, 7) - 1]} ${dataDates().trials.slice(0, 4)}`;
+  ok(html.includes(`<title>${want}${want.length + 16 <= 60 ? ' | OpenLandscape' : ''}</title>`), `${mid}: the title is "${want}" (with the brand when it fits in 60 characters)`);
+  const descOf = h => h.match(/<meta name="description" content="([^"]*)"/)[1];
+  ok(/^(\d+ (approved|filed|in Phase 3|earlier)(, |: every drug in active ))+/.test(descOf(html)) && descOf(html).includes(`every drug in active ${shown} trials.`) && (!L.late || descOf(html).includes(`Next Phase 3 result: ${L.late.drug.replace(/&/g, '&amp;')}, `)), `${mid}: the description leads with the counts by stage and names the next Phase 3 result: ${descOf(html)}`);
   ok(L.programs.slice(0, DISEASE_TOP).every(p => html.includes(`href="/drugs/${encodeURIComponent(p.id)}"`)), `${mid}: each drug name links to its drug page`);
   ok(/<dt>Summary<\/dt><dd>\d+ drugs are in active/.test(html) && html.includes(`drugs in active ${shown} trials · Updated`), `${mid}: the grey line and the Summary sentence`);
   ok(html.includes('data-order="dev"'), `${mid}: the list's last line says drugs in development come first`);
@@ -119,11 +121,12 @@ ok(mid && huge && tiny && none, `pages of each size: ${mid}, ${huge}, ${tiny}, $
   const plain = counts.filter(s => plainName(breakdown(s)?.name || '')).length;
   ok(plainName('Breast Neoplasms') === 'Breast Cancer' && plainName('Psoriasis') === null && plain >= 20 && plain <= 60, `plain names where trials use them: Breast Cancer, and ${plain} pages in all`);
   const html = diseasePage(breakdown('breast-neoplasms'), { list: diseaseSummary(diseaseDrugs('breast-neoplasms')) });
-  ok(html.includes('<h1>Breast Cancer <span class="regterm">Breast Neoplasms</span></h1>') && html.includes('Registry term: Breast Neoplasms.') && html.includes('<title>Breast Cancer drugs'), 'Breast Cancer · Breast Neoplasms: heading, title and description');
+  ok(html.includes('<h1>Breast Cancer <span class="regterm">Breast Neoplasms</span></h1>') && html.includes('Registry term: Breast Neoplasms.') && html.includes('<title>Breast Cancer: '), 'Breast Cancer · Breast Neoplasms: heading, title and description');
 }
 {
   const before = diseasePage(breakdown(mid), {});
   ok(rowsOf(before) === 0 && before.includes(`Search ${breakdown(mid).name}`), 'before the helper reaches a disease, the page is as it was (no list)');
+  ok(before.includes(`<title>${breakdown(mid).name}: ${breakdown(mid).drugs} drugs in trials, `) && !before.includes('sub-diseases and trial counts'), 'before the helper reaches it, the title already gives the drug count, not "sub-diseases and trial counts"');
 }
 // The helper: a worker thread works out the top 10 and counts, the same as on request.
 {

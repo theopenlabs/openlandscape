@@ -1,0 +1,10 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.theopenlabs/openlandscape",
+  "title": "OpenLandscape",
+  "description": "Drug pipelines from public trial registries and regulators: every drug for a disease, with sources.",
+  "repository": { "url": "https://github.com/theopenlabs/openlandscape", "source": "github" },
+  "version": "0.1.0",
+  "websiteUrl": "https://openlandscape.app/connect?via=mcp-registry",
+  "remotes": [{ "type": "streamable-http", "url": "https://openlandscape.app/mcp" }]
+}

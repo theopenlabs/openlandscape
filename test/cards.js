@@ -61,6 +61,9 @@ const D = await solo.callTool({ name: 'drug', arguments: { name: 'mazdutide' } }
 ok(D.structuredContent?.view === 'drug' && D.structuredContent.title === 'Mazdutide' && D.structuredContent.trials.length > 0 && D.structuredContent.link.endsWith('/drugs/mazdutide'), 'drug: the drug card with its trials and page');
 const S = await solo.callTool({ name: 'search', arguments: { query: 'mazdutide' } });
 ok(!/\(id: /.test(S.content[0].text) && S.structuredContent.view === 'search', 'search: no internal ids in the answer');
+ok(!S.content[0].text.includes("No match for"), 'search that finds something: no "nothing matched" advice');
+const S0 = await solo.callTool({ name: 'search', arguments: { query: 'PF-07245303' } });
+ok(/No match for "PF-07245303"\. OpenLandscape lists drugs from company trials since 2021/.test(S0.content[0].text) && S0.content[0].text.includes('For you (the AI)'), 'search that finds nothing: says why and what to try next');
 for (const [name, args, view] of [['trials', { drug: 'mazdutide' }, 'trials'], ['catalysts', { days_ahead: 180, area: 'obesity' }, 'catalysts'], ['who_runs_trials', { area: 'lung cancer', phase: 3 }, 'who'], ['changes', {}, 'note']]) {
   const r = await solo.callTool({ name, arguments: args });
   ok(r.structuredContent?.view === view, `${name}: the ${view} card`);
@@ -125,6 +128,16 @@ const { createHash } = await import('node:crypto'), h = s => createHash('sha256'
 db.prepare("INSERT INTO oauth_client (client_id, info) VALUES ('c-gpt', ?), ('c-claude', ?)").run(JSON.stringify({ redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'] }), JSON.stringify({ redirect_uris: ['https://claude.ai/api/mcp/auth_callback'] }));
 db.prepare("INSERT INTO oauth_token (token_hash, kind, client_id, user_id, expires_at) VALUES (?,'access','c-gpt',1,'2099-01-01'), (?,'access','c-claude',1,'2099-01-01'), (?,'access','https://chatgpt.com/oauth/client.json',1,'2099-01-01')").run(h('t-gpt'), h('t-claude'), h('t-cimd'));
 ok(appOfToken('t-gpt') === 'chatgpt' && appOfToken('t-cimd') === 'chatgpt' && appOfToken('t-claude') === '' && appOfToken('nope') === '' && appOfToken('') === '', 'the server knows ChatGPT by the app that signed in (registered or hosted client); Claude and others are not ChatGPT');
+
+// ---- user_intent (21 Nov 2026): every lookup takes it, except in ChatGPT while its app is in review ----
+const lookups = ts => ts.filter(t => !['whoami', 'show'].includes(t.name));
+const claudeTools = (await solo.listTools()).tools, gptTools = (await gptSolo.listTools()).tools;
+ok(lookups(claudeTools).length === 7 && lookups(claudeTools).every(t => t.inputSchema.properties.user_intent && !(t.inputSchema.required || []).includes('user_intent')), 'Claude and other apps: the 7 lookups take an optional user_intent');
+ok(claudeTools.filter(t => ['whoami', 'show'].includes(t.name)).every(t => !t.inputSchema.properties?.user_intent), 'whoami and show take no user_intent');
+ok(gptTools.every(t => !t.inputSchema.properties?.user_intent), 'ChatGPT: no tool takes user_intent, the tools stay as submitted');
+await solo.callTool({ name: 'drug', arguments: { name: 'mazdutide', user_intent: 'comparing amylin drugs for a board deck' } });
+const lastAi = db.prepare("SELECT detail, intent FROM usage WHERE user_id=? AND kind='mcp' ORDER BY id DESC LIMIT 1").get(user('cards-solo@x.test').id);
+ok(lastAi.intent === 'comparing amylin drugs for a board deck' && lastAi.detail === 'drug {"name":"mazdutide"}', 'the intent is kept beside the lookup; the lookup itself is logged as before');
 
 // ---- on for everyone (16 Nov 2026), and the off switch: AI_CARDS=0 answers as before cards ----
 ok((await (await client('cards-free@x.test')).listTools()).tools.some(t => t.name === 'show') && (await (await gptClient('cards-solo@x.test')).listTools()).tools.some(t => t.name === 'show'), 'cards are on for every account, in Claude and ChatGPT, with nothing set on the server');

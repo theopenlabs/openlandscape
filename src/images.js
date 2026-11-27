@@ -119,13 +119,13 @@ ${titleSvg}${factSvg}${extra}
 
 // What each kind of page puts on its preview.
 const stageCounts = L => (L.stats?.by_phase || []).filter(p => p.count > 0).map(p => ({ level: p.level, name: p.name, count: p.count }));
-export const landingPreview = () => previewSvg({ title: 'See every drug in development, with a source for every fact' });
+export const landingPreview = () => previewSvg({ title: 'The drug pipeline for any disease, target or company' });
 export function landscapePreview(L, { title, slug }) {
   const n = L.stats.programs, stage = L.phase_min >= 2 ? `, Phase ${L.phase_min} or later` : '';
   return previewSvg({ title: title || heading(L.area), fact: `${n} ${n === 1 ? 'drug' : 'drugs'} in active trials${stage}`, path: `/landscapes/${slug}`, stages: stageCounts(L) });
 }
 export function drugPreview(d) {
-  const now = Q.today(), next = (d.catalysts || []).find(c => (c.date + '-99').slice(0, 10) >= now);
+  const next = d.next_catalyst;
   const stage = String(d.stage?.label || '').replace(/^Approved \((.+)\)$/, 'Approved in $1');
   return previewSvg({ title: d.name, fact: (d.companies || []).map(c => c.name).join(' · ') || d.company || '', path: `/drugs/${encodeURIComponent(d.id)}`,
     fields: [['Stage', stage || 'Not known'], ['Next milestone', next ? shortDate(next.date) : 'None planned']].filter(Boolean) });

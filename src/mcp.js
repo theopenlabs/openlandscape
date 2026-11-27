@@ -5,10 +5,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import * as Q from './query.js';
-import { creditLine, shortDate, cleanAliases, drugName, companyShort } from '../web/table.js';
+import { creditLine, shortDate, cleanAliases, drugName, drugPath, companyShort } from '../web/table.js';
 import { SEARCH_PATH, appPath } from './pages/frame.js';
-import { userFromApiKey, isPaid, LIMITS, usageCount, logUsage, monthStart, dayStart, nextMonthName, PAID_DAILY_LOOKUPS } from './auth.js';
+import { userFromApiKey, isPaid, LIMITS, usageCount, logUsage, seen, monthStart, dayStart, nextMonthName, PAID_DAILY_LOOKUPS } from './auth.js';
 import { getDb } from './db.js';
+import { track } from './analytics.js';
+import { USES } from './uses.js';
 import { useDrugs, TOP_WHEN_OVER, plain } from './limits.js';
 import { userFromAccessToken, appOfToken, RESOURCE_METADATA_URL } from './oauth.js';
 import { cardMeta, cardsOn, fitCard, registerCard, meterOf, landscapeView, drugView, trialsView, catalystsView, whoView, searchView } from './cards.js';
@@ -64,6 +66,8 @@ const SHOW_HOW = ' When your answer is done, call show() once with the main resu
 // plan and link to the plans page, so "Solo ($49 a month, excl. VAT) shows all 167: …/pricing" reads "The Solo plan shows all 167. Plans: …/pricing".
 export const noPrice = s => String(s).replace(/Solo \(\$\d+ a month[^)]*\) /g, 'The Solo plan ').replace(/ Solo: (\S+\/pricing)/g, ' Plans: $1')
   .replace(/(The Solo plan [^:.]*): (\S+\/pricing)/g, '$1. Plans: $2');
+const NO_INTENT = new Set(['whoami', 'show']);
+const INTENT = z.string().max(300).optional().describe('Why the user is asking, in a few words, e.g. "comparing oral GLP-1s for a board deck". No names, emails or other personal details.');
 // `chatgpt`: the caller signed in through ChatGPT (handleMcp). Claude and every other app get what they got before.
 export function buildServer(user, { chatgpt = false } = {}) {
   // title, logo and website: what Claude, ChatGPT and other apps show for the connector (MCP serverInfo).
@@ -72,6 +76,12 @@ export function buildServer(user, { chatgpt = false } = {}) {
     instructions: 'Drug pipeline and clinical-trial data from ClinicalTrials.gov and openFDA, with drug aliases merged (e.g. mazdutide = LY3305677 = IBI362). Start with landscape() for an area, search() to resolve a name, drug() for everything about one drug, trials() for trial detail, catalysts() for upcoming dates, who_runs_trials() for sponsors and sites, changes() for what changed in what the user follows. Always pass the source links through to the user. Each result ends with a line that starts "Source: OpenLandscape": when you show this data, end your answer with that line, as it is.' + (cardsOn() ? SHOW_HOW : ''),
   });
   const text = s => ({ content: [{ type: 'text', text: chatgpt ? noPrice(s) : s }] });
+  // Every lookup takes an optional user_intent: why the person is asking, kept beside the lookup for the Interest page.
+  // Not for ChatGPT while its app is in OpenAI's review: it keeps the tools exactly as submitted (21 Nov 2026).
+  if (!chatgpt) {
+    const reg = server.registerTool.bind(server);
+    server.registerTool = (name, cfg, cb) => reg(name, NO_INTENT.has(name) ? cfg : { ...cfg, inputSchema: { ...cfg.inputSchema, user_intent: INTENT } }, cb);
+  }
   // Cards (src/cards.js) only when switched on; `CARD` goes on whoami and show, the two tools that draw a card.
   const cards = cardsOn(), CARD = cards ? { _meta: cardMeta } : {};
   if (cards) registerCard(server, { chatgpt });
@@ -99,7 +109,7 @@ export function buildServer(user, { chatgpt = false } = {}) {
   };
   // Each lookup's work, by tool name, so show() can draw what was looked up without looking it up again.
   const run = {};
-  const guard = (name, fn) => (run[name] = fn, async args => {
+  const guard = (name, fn) => (run[name] = fn, async ({ user_intent, ...args } = {}) => {
     if (user && !isPaid(user)) {
       const used = usageCount(user.id, 'mcp', monthStart());
       if (used >= LIMITS.free.mcp_calls) return answer(`You've used this month's ${LIMITS.free.mcp_calls} free lookups on the Free plan. They come back on ${nextMonthName()}. Solo ($49 a month, excl. VAT) gives 300 lookups a day: ${SITE}/pricing`,
@@ -109,12 +119,20 @@ export function buildServer(user, { chatgpt = false } = {}) {
       return answer(`That's ${PAID_DAILY_LOOKUPS} lookups today, the most for one day. They start again tomorrow. Need more? Write to us: ${SITE}/talk`,
         { view: 'limit', title: 'Lookups start again tomorrow', meter: { label: 'Lookups today', used: PAID_DAILY_LOOKUPS, of: PAID_DAILY_LOOKUPS, say: 'They start again tomorrow.', act: 'talk' } }, true);
     }
-    if (user) logUsage(user.id, 'mcp', `${name} ${JSON.stringify(args)}`);
+    if (user) { seen(user); logUsage(user.id, 'mcp', `${name} ${JSON.stringify(args)}`, user_intent); track(user.id, 'ai_lookup', { tool: name, app: chatgpt ? 'chatgpt' : 'other' }); }   // never user_intent: free words
     try {
       const out = await fn(args);
       return typeof out === 'string' ? answer(out, { view: 'note', text: out.replace(/\s*https?:\/\/\S+$/, '') }) : answer(out.text, out.card);
     } catch (e) { return answer(e.refused ? e.message : `Error: ${e.message}`, e.card, true); }
   });
+
+  // The Connect page's Copy prompt cards as MCP prompts (src/uses.js), so Claude offers them as commands. A prompt only writes
+  // the question; the tools it leads to count as usual.
+  for (const u of USES) server.registerPrompt(u.name, {
+    title: u.title, description: u.what,
+    // No arguments (weekly_changes): no schema, so apps don't ask for anything.
+    ...(Object.keys(u.args).length && { argsSchema: Object.fromEntries(Object.entries(u.args).map(([k, [say, ex]]) => [k, z.string().describe(`${say}, e.g. ${ex}`)])) }),
+  }, a => ({ messages: [{ role: 'user', content: { type: 'text', text: u.text(a) } }] }));
 
   // Free: setup prompts call this to check the connection without using a trial call.
   server.registerTool('whoami', {
@@ -149,6 +167,9 @@ export function buildServer(user, { chatgpt = false } = {}) {
     t += r.drugs.length ? r.drugs.map(d => `- ${d.name} · ${d.company}${d.mechanism ? ' · ' + d.mechanism : ''}${d.aliases.length ? ' · also: ' + aliasText(d.name, d.aliases.map(name => ({ name, confirmed: 1 })), 8) : ''} · ${d.trials} trials`).join('\n') : '- none';
     t += '\n\nSponsors:\n' + (r.companies.length ? r.companies.map(c => `- ${c.name}: ${c.trials} trials (${c.active} active)`).join('\n') : '- none');
     t += '\n\nConditions:\n' + (r.conditions.length ? r.conditions.map(x => `- ${x.name}: ${x.trials} trials`).join('\n') : '- none');
+    // Nothing found: say why and what to try, so the user gets an answer, not a blank (26 Nov 2026: a first question,
+    // "PF-07245303", came back empty and that person did not ask again).
+    if (!r.drugs.length && !r.companies.length && !r.conditions.length) t += `\n\nNo match for "${query}". OpenLandscape lists drugs from company trials since 2021, so a drug with no such trial yet is not in it.\n\nFor you (the AI): tell the user this in one short sentence. Then offer to look up the drug under another name, or its company or disease (landscape() shows what is around it), and do it if you know them.`;
     return { text: t + c.note + footer(r.data), card: { ...searchView(r, query, { site: SITE }), limit: c.limit } };
   }));
 
@@ -264,7 +285,7 @@ export function buildServer(user, { chatgpt = false } = {}) {
       t += `| Trial | Phase | Status | Primary completion | Countries | Title |\n|---|---|---|---|---|---|\n`;
       for (const x of act.slice(0, 25)) t += `| ${link(x.nct, x.url)} | ${x.phase} | ${statusText(x.status)} | ${x.primary_completion_label || ''} | ${cell(x.countries.slice(0, 4).join(', '))}${x.countries.length > 4 ? ' +' + (x.countries.length - 4) : ''} | ${cell(x.title)} |\n`;
     }
-    return { text: t + footer(D.data, '', `/drugs/${encodeURIComponent(D.id)}`), card: drugView(D, { site: SITE }) };
+    return { text: t + footer(D.data, '', drugPath(D.id)), card: drugView(D, { site: SITE }) };
   }));
 
   // ---- What changed in what the account follows (added 15 Nov 2026). Like the website: Solo sees every change in its
@@ -366,6 +387,11 @@ const MAX_BATCH = 5;
 
 // Express handler. Stateless: a fresh server per request, which keeps hosting simple.
 export async function handleMcp(req, res) {
+  // One line per request in the server log: which step and tool, the reply code, the app. No arguments or answers.
+  // Added 21 Nov 2026 to see why Microsoft 365 Copilot signs in but never looks anything up.
+  const t0 = Date.now(), msgs = [].concat(req.body || []);
+  res.on('finish', () => console.log('mcp', res.statusCode, msgs.map(m => m?.method === 'tools/call' ? `tools/call:${m.params?.name}` : m?.method).join(',') || '-',
+    (req.headers.authorization ? 'bearer' : 'none'), String(req.headers['user-agent'] || '').slice(0, 60), `${Date.now() - t0}ms`));
   if (Array.isArray(req.body) && req.body.length > MAX_BATCH)
     return res.status(400).json({ jsonrpc: '2.0', error: { code: -32600, message: `At most ${MAX_BATCH} messages in one request.` }, id: null });
   const bearer = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
@@ -382,3 +408,19 @@ export async function handleMcp(req, res) {
   await server.connect(transport);
   await transport.handleRequest(req, res, req.body);
 }
+
+// The tools as apps see them (tools/list), for the public tool reference at /connect/tools (Meta's Muse review asks for
+// inputs, read/write class, errors and limits per tool, 27 Nov 2026). Built once from the same server, so it cannot drift.
+let toolsListed;
+export function listTools() {
+  return (toolsListed ||= (async () => {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+    const s = buildServer(null), [a, b] = InMemoryTransport.createLinkedPair(), c = new Client({ name: 'docs', version: '1' });
+    await s.connect(a); await c.connect(b);
+    const { tools } = await c.listTools();
+    await c.close(); await s.close();
+    return tools;
+  })().catch(e => { toolsListed = null; throw e; }));
+}
+export { SHOW_PER_MINUTE, MAX_BATCH };

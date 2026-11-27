@@ -43,27 +43,41 @@ ok(V.refHost('javascript:alert(1)') === '' && V.refHost('android-app://com.slack
 // ---- how a new account found us ----
 db.prepare("INSERT INTO user (email, created_at) VALUES ('new@x.test', datetime('now')), ('old@x.test', datetime('now','-10 days'))").run();
 const [fresh, old] = db.prepare('SELECT * FROM user ORDER BY id').all();
-V.recordView({ p: '/app', f: { r: 'https://www.google.com/', p: '/drugs/tirzepatide' } }, { ...at, user: fresh });
+const first = o => JSON.stringify(o);
+ok(V.noteFirstVisit(fresh.id, first({ r: 'www.google.com', p: '/drugs/tirzepatide?q=x', v: '' }), 'dashboard.openlandscape.app'), 'the first visit, read from the cookie when the account is made');
 let u = db.prepare('SELECT * FROM user WHERE id=?').get(fresh.id);
-ok(u.first_ref === 'google.com' && u.first_page === '/drugs/tirzepatide' && views().at(-1).signed_in === 1, 'a new account keeps the site and page that brought it');
-V.recordView({ p: '/app', f: { r: 'https://x.com/', p: '/' } }, { ...at, user: u });
-ok(db.prepare('SELECT first_ref FROM user WHERE id=?').pluck().get(fresh.id) === 'google.com', 'and keeps the first one');
-V.recordView({ p: '/app', f: { r: '', p: '/' } }, { ...at, user: old });
-ok(db.prepare('SELECT first_ref FROM user WHERE id=?').pluck().get(old.id) === null, 'an account older than two days is not given one');
-db.prepare("INSERT INTO user (email, created_at) VALUES ('direct@x.test', datetime('now'))").run();
-V.recordView({ p: '/app', f: { r: '', p: '/pricing' } }, { ...at, user: db.prepare("SELECT * FROM user WHERE email='direct@x.test'").get() });
-ok(db.prepare("SELECT first_ref FROM user WHERE email='direct@x.test'").pluck().get() === 'direct', 'typed in or a bookmark: direct');
+ok(u.first_ref === 'google.com' && u.first_page === '/drugs/tirzepatide', 'a new account keeps the site and page that brought it');
+ok(!V.noteFirstVisit(fresh.id, first({ r: 'x.com', p: '/' })) && db.prepare('SELECT first_ref FROM user WHERE id=?').pluck().get(fresh.id) === 'google.com', 'and keeps the first one');
+ok(!V.noteFirstVisit(old.id, 'not json') && !V.noteFirstVisit(old.id, first({ r: 'x.com' })) && !V.noteFirstVisit(old.id, '') && db.prepare('SELECT first_ref FROM user WHERE id=?').pluck().get(old.id) === null, 'no cookie, or one that makes no sense: nothing kept');
+ok(V.firstVisit(first({ r: '', p: '/pricing' })).ref === 'direct' && V.firstVisit(first({ r: 'openlandscape.app', p: '/signin' }), 'dashboard.openlandscape.app').ref === 'direct', 'typed in, a bookmark, or our own other address: direct');
 // ---- link tags (?via=li-dm) ----
 ok(V.viaTag('LI-DM') === 'li-dm' && V.viaTag('<script>x</script>') === 'scriptxscript' && V.viaTag('a'.repeat(80)).length === 30 && V.viaTag(null) === '', 'a link tag is short, lowercase, letters, digits and dashes');
 V.recordView({ p: '/', v: 'Reddit<1>' }, at);
 ok(views().at(-1).via === 'reddit1' && views().at(-1).path === '/', 'a page opened with ?via= keeps the tag');
 V.recordView({ p: '/drugs/x' }, at);
 ok(views().at(-1).via === '', 'without one: empty');
-db.prepare("INSERT INTO user (email, created_at) VALUES ('tagged@x.test', datetime('now'))").run();
-V.recordView({ p: '/app', f: { r: 'https://www.linkedin.com/', p: '/', v: 'li-dm' } }, { ...at, user: db.prepare("SELECT * FROM user WHERE email='tagged@x.test'").get() });
-ok(db.prepare("SELECT first_ref FROM user WHERE email='tagged@x.test'").pluck().get() === 'via:li-dm', 'a new account that came by a tagged link keeps the tag, over the sending site');
+ok(V.firstVisit(first({ r: 'www.linkedin.com', p: '/', v: 'Li-DM<' })).ref === 'via:li-dm', 'a new account that came by a tagged link keeps the tag, over the sending site');
 ok(/get\('via'\)/.test(V.visitScript(false)) && /v:v/.test(V.visitScript(false)), 'the script sends the tag and keeps it with the first visit');
-ok(/localStorage/.test(V.visitScript(false)) && /var s=1/.test(V.visitScript(true)) && /fetch\('\/v'/.test(V.visitScript(true)), 'every page carries the script; it knows whether the person is signed in');
+ok(/document\.cookie=k\+'='/.test(V.visitScript(false)) && /max-age=0/.test(V.visitScript(true)) && /var s=1/.test(V.visitScript(true)) && /fetch\('\/v'/.test(V.visitScript(true)), 'every page carries the script; it knows whether the person is signed in');
+
+// ---- limits on the counter (20 Nov: one bot on 11,000 addresses) ----
+const hr = h => new Date(`2026-11-25T${String(h).padStart(2, '0')}:10:00Z`);
+const rows = () => db.prepare("SELECT count(*) FROM page_view WHERE day >= '2026-11-25'").pluck().get();
+let mailsBefore = mails.length;
+for (let i = 0; i < V.VIEW_CAP.newHour; i++) V.recordView({ p: '/signin' }, { ...at, ip: `10.1.${i >> 8}.${i & 255}`, now: hr(9) });
+ok(rows() === 300 && mails.length === mailsBefore, '300 new signed-out visitors in an hour are counted');
+ok(!V.recordView({ p: '/signin' }, { ...at, ip: '10.9.9.9', now: hr(9) }) && !V.recordView({ p: '/' }, { ...at, ip: '10.9.9.8', now: hr(9) }) && rows() === 300, 'the next new one that hour is not');
+await new Promise(r => setTimeout(r, 100));   // the email is sent after the page is answered
+ok(mails.length === mailsBefore + 1 && /Visits paused: 300 new visitors/.test(mails.at(-1)), 'and we get one email');
+ok(V.recordView({ p: '/drugs/x' }, { ...at, ip: '10.1.0.5', now: hr(9) }) && rows() === 301, 'someone already counted that day still is');
+ok(V.recordView({ p: '/app' }, { ...at, ip: '10.9.9.7', now: hr(9), user: { id: 999, first_ref: 'x' } }), 'a signed-in person still is');
+ok(V.recordView({ p: '/' }, { ...at, ip: '10.9.9.9', now: hr(10) }) && mails.length === mailsBefore + 1, 'the next hour, new visitors count again');
+const day2 = new Date('2026-11-26T08:00:00Z');
+let n = 0;
+for (let i = 0; i < 505; i++) n += V.recordView({ p: '/' }, { ...at, ip: '10.7.7.7', now: day2 }) ? 1 : 0;
+ok(n === V.VIEW_CAP.computerDay, 'at most 500 rows a day from one computer');
+ok(V.recordView({ p: '/' }, { ...at, ip: '10.7.7.7', now: new Date('2026-11-27T08:00:00Z') }), 'and the next day it counts again');
+mails.length = mailsBefore;
 
 // ---- bot watch on signed-out pages ----
 L.countPage('198.51.100.9', new Date(), 'Scrapy/2.11 (+https://scrapy.org)');

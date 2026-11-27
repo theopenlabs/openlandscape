@@ -11,7 +11,7 @@ import { revocationHandler } from '@modelcontextprotocol/sdk/server/auth/handler
 import { metadataHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/metadata.js';
 import { InvalidClientMetadataError, InvalidGrantError, InvalidTargetError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { getDb } from './db.js';
-import { dropConnections } from './auth.js';
+import { makeRoom } from './auth.js';
 import { oauthConsentPage } from './pages/connect.js';
 
 const sha = s => createHash('sha256').update(String(s)).digest('hex');
@@ -44,18 +44,23 @@ function clientTooBig(info) {
   return '';
 }
 // Apps registered over a day ago that never got a sign-in started or a token: deleted (hourly, src/server.js).
+// KEEP_OAUTH_CLIENTS (comma list of client ids) are never deleted: a client made once and entered in a directory by hand
+// (Microsoft 365 Copilot's), which would otherwise go on its first quiet day and break sign-in for everyone.
 export function pruneClients() {
+  const keep = String(process.env.KEEP_OAUTH_CLIENTS || '').split(',').map(s => s.trim()).filter(Boolean);
   return getDb().prepare(`DELETE FROM oauth_client WHERE created_at < datetime('now','-1 day')
+    AND client_id NOT IN (SELECT value FROM json_each(?))
     AND client_id NOT IN (SELECT client_id FROM oauth_token WHERE client_id IS NOT NULL)
     AND client_id NOT IN (SELECT client_id FROM oauth_code WHERE client_id IS NOT NULL)
-    AND client_id NOT IN (SELECT client_id FROM oauth_request WHERE client_id IS NOT NULL)`).run().changes;
+    AND client_id NOT IN (SELECT client_id FROM oauth_request WHERE client_id IS NOT NULL)`).run(JSON.stringify(keep)).changes;
 }
 
-function issue(clientId, userId, resource) {
+// connectedAt: when the person approved the app; a renewal passes on the old key's, so it survives renewals.
+function issue(clientId, userId, resource, connectedAt) {
   const access = 'ola_' + rand(32), refresh = 'olr_' + rand(32);
-  const ins = getDb().prepare("INSERT INTO oauth_token (token_hash, kind, client_id, user_id, resource, expires_at) VALUES (?,?,?,?,?,datetime('now', ?))");
-  ins.run(sha(access), 'access', clientId, userId, resource || null, `+${ACCESS_SECONDS} seconds`);
-  ins.run(sha(refresh), 'refresh', clientId, userId, resource || null, `+${REFRESH_DAYS} days`);
+  const ins = getDb().prepare("INSERT INTO oauth_token (token_hash, kind, client_id, user_id, resource, expires_at, connected_at) VALUES (?,?,?,?,?,datetime('now', ?),coalesce(?, datetime('now')))");
+  ins.run(sha(access), 'access', clientId, userId, resource || null, `+${ACCESS_SECONDS} seconds`, connectedAt || null);
+  ins.run(sha(refresh), 'refresh', clientId, userId, resource || null, `+${REFRESH_DAYS} days`, connectedAt || null);
   return { access_token: access, token_type: 'Bearer', expires_in: ACCESS_SECONDS, refresh_token: refresh };
 }
 // Codes and refresh tokens work once: the row is deleted as it is used.
@@ -93,7 +98,7 @@ export const provider = {
     const row = take('oauth_token', 'token_hash', refreshToken, client.client_id);
     if (row.kind !== 'refresh') throw new InvalidGrantError('Not a refresh token');
     getDb().prepare("DELETE FROM oauth_token WHERE expires_at <= datetime('now')").run();
-    return issue(client.client_id, row.user_id, row.resource);
+    return issue(client.client_id, row.user_id, row.resource, row.connected_at || row.created_at);
   },
   async verifyAccessToken(token) {
     const row = getDb().prepare("SELECT * FROM oauth_token WHERE token_hash=? AND kind='access' AND expires_at > datetime('now')").get(sha(token));
@@ -212,7 +217,7 @@ export function oauthRouter({ currentUser }) {
     const db = getDb();
     db.prepare('DELETE FROM oauth_request WHERE id_hash=?').run(p.id_hash);
     if (req.body.allow !== '1') return res.redirect(302, back(p, { error: 'access_denied', error_description: 'The person declined.' }));
-    dropConnections(user.id);   // one AI app at a time: this one replaces any other app or key
+    makeRoom(user, { client: p.client_id });   // Free: this app replaces any other; paid: up to 3 apps, oldest dropped
     const code = rand(32);
     db.prepare("INSERT INTO oauth_code (code_hash, client_id, user_id, challenge, redirect_uri, resource, expires_at) VALUES (?,?,?,?,?,?,datetime('now','+10 minutes'))")
       .run(sha(code), p.client_id, user.id, p.params.codeChallenge, p.params.redirectUri, p.params.resource || null);

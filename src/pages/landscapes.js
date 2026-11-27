@@ -1,11 +1,11 @@
 // Public landscape pages: one landscape, the list of ready-made ones, and the disease breakdown.
 import { esc, landscapeBody, rowsHTML, shortDate, milestonePlain, sourcesRow, drugName, exportActs } from '../../web/table.js';
-import { BRAND, prettyDate, layout, footer, pageHead, orgRef, siteUrl, crumbsLd } from './shared.js';
+import { BRAND, prettyDate, layout, footer, pageHead, orgRef, siteUrl, crumbsLd, searchTitle, monthOf, dayOf, stageCounts } from './shared.js';
 
 // A drug list as a dataset (schema.org Dataset, step 20), for Google Dataset Search and AI tools.
 const SOURCES = ['https://clinicaltrials.gov', 'https://euclinicaltrials.eu', 'https://open.fda.gov', 'https://www.ema.europa.eu'];
 const datasetLd = ({ name, desc, path, updated, keywords }) => ({ '@type': 'Dataset', name, description: desc, url: siteUrl() + path,
-  creator: orgRef(), publisher: orgRef(), isBasedOn: SOURCES, keywords, ...(updated ? { dateModified: updated } : {}) });
+  creator: orgRef(), publisher: orgRef(), license: siteUrl() + '/terms', isBasedOn: SOURCES, keywords, ...(updated ? { dateModified: updated } : {}) });
 import { followBoxes } from './app.js';
 import { icon } from '../../web/icons.js';
 import { searchHref, SEARCH_PATH } from './frame.js';
@@ -24,7 +24,7 @@ import { drugHref } from './entities.js';
 // description that name the drugs. Signed out: the top DISEASE_TOP, then the sign-in box, and no Search button. Signed in:
 // `list.programs` as given (the whole list, or the top 20 with `meter` above it past the allowance), and "Open in Search".
 // Without `list` (the helper has not reached this disease since the server started) the page is as before.
-export function diseasePage(d, { user, side = '', updated = '', list = null, meter = '' } = {}) {
+export function diseasePage(d, { user, side = '', updated = '', list = null, meter = '', more = '' } = {}) {
   const n = (k, one, many) => `${k} ${k === 1 ? one : many}`;
   const fmt = k => k.toLocaleString('en-US');
   const row = (c, note) => `<tr><td><a class="plainlink" href="/diseases/${esc(c.slug)}"><b>${esc(c.name)}</b></a>${note ? `<div class="sub">${esc(note)}</div>` : c.children ? `<div class="sub">${n(c.children, 'sub-disease', 'sub-diseases')}</div>` : ''}</td><td class="num">${c.drugs}</td><td class="num">${c.active}</td></tr>`;
@@ -39,8 +39,10 @@ export function diseasePage(d, { user, side = '', updated = '', list = null, met
   const plainNm = list ? plainName(d.name) : null, shown = plainNm || d.name;
   const by = l => list?.stats.by_phase.find(b => b.level === l)?.count || 0;
   const late = list?.late;
-  let title = `${d.name}: sub-diseases and trial counts | ${BRAND}`;
-  let desc = `What a search for ${d.name} on ${BRAND} includes: ${d.children.length} sub-diseases, ${d.active} active trials, ${d.drugs} drugs.`;
+  // Google result wording (26 Nov): the drug count and the data's month, also before the helper has reached this disease.
+  const nDrugs = k => `${fmt(k)} ${k === 1 ? 'drug' : 'drugs'}`;
+  let title = d.drugs ? searchTitle(`${d.name}: ${nDrugs(d.drugs)} in trials, ${monthOf(updated)}`) : `${d.name}: sub-diseases and trial counts | ${BRAND}`;
+  let desc = d.drugs ? `${nDrugs(d.drugs)} in ${fmt(d.active)} active ${d.name} ${d.active === 1 ? 'trial' : 'trials'}${d.children.length ? `, and the ${n(d.children.length, 'disease', 'diseases')} under it` : ''}, by the registry's disease terms.` : `What a search for ${d.name} on ${BRAND} includes: ${d.children.length} ${d.children.length === 1 ? 'sub-disease' : 'sub-diseases'}, ${d.active} active ${d.active === 1 ? 'trial' : 'trials'}, ${d.drugs} ${d.drugs === 1 ? 'drug' : 'drugs'}.`;
   let grey = `What a search for ${esc(d.name)} includes, by the registry’s disease terms`;
   let fol = `<a class="btn sm" href="${esc(searchHref(d.name, 2))}">${icon('search', 16)}Search ${esc(d.name)}</a><span>Every drug in its active trials, Phase 2 and later</span>`;
   let h1 = esc(d.name), summary = '', drugsBox = '';
@@ -50,17 +52,19 @@ export function diseasePage(d, { user, side = '', updated = '', list = null, met
   ${stat('Sub-diseases', d.children.length, `${d.children.length ? 'Included in the search' : 'None on the map'}${d.left_out.length ? ` · ${d.left_out.length} left out` : ''}`)}
 </div>`;
   if (list) {
-    const top3 = list.programs.slice(0, 3).map(p => p.drug);
-    title = `${shown} drugs: pipeline and trials | ${BRAND}`;
-    desc = drugs ? `${fmt(drugs)} ${drugs === 1 ? 'drug' : 'drugs'} in ${fmt(d.active)} active ${shown} trials, in development first: ${top3.join(', ')}${drugs > 3 ? ' and more' : ''}.${plainNm ? ` Registry term: ${d.name}.` : ''} Each linked to its source.`
+    // "4 in Phase 3, 9 earlier: every drug in active GIST trials. Next Phase 3 result: Ripretinib, Mar 2027." One stage only
+    // ("13 drugs in active … trials") when the split would say nothing.
+    const a = by(5), f = by(4), p3 = by(3), rest = drugs - a - f - p3;
+    const split = [a && `${fmt(a)} approved`, f && `${fmt(f)} filed`, p3 && `${fmt(p3)} in Phase 3`, rest && `${fmt(rest)} earlier`].filter(Boolean);
+    title = drugs ? searchTitle(`${shown}: ${nDrugs(drugs)} in trials, ${monthOf(updated)}`) : `${shown} drugs: pipeline and trials | ${BRAND}`;
+    desc = drugs ? `${split.length > 1 ? `${split.join(', ')}: every drug in active ${shown} trials.` : `${nDrugs(drugs)} in active ${shown} trials.`}${late ? ` Next Phase 3 result: ${late.drug}, ${late.when}.` : ''}${plainNm ? ` Registry term: ${d.name}.` : ''} ${drugs === 1 ? 'Linked' : 'Each linked'} to its source.`
       : `${d.name}: ${fmt(d.active)} active ${d.active === 1 ? 'trial' : 'trials'} and the diseases under it, by the registry's disease terms.`;
     grey = `${fmt(drugs)} ${drugs === 1 ? 'drug' : 'drugs'} in active ${esc(shown)} trials${updated ? ` · Updated ${prettyDate(updated)}` : ''}`;
     // Signed out there is no Search button: the Drugs box's "Sign in free" is the one next step (18 Nov).
     fol = user ? `<a class="btn sm" href="${esc(searchHref(d.name, 2))}">${icon('search', 16)}Open in Search</a><span>Filters, follow and download</span>` : '';
     if (plainNm) h1 = `${esc(plainNm)} <span class="regterm">${esc(d.name)}</span>`;
     // The answer as one sentence, the About box's first row: visible, for people and AI tools to quote.
-    const a = by(5), f = by(4), p3 = by(3), rest = drugs - a - f - p3;
-    const parts = [a && `${fmt(a)} approved`, f && `${fmt(f)} filed`, p3 && `${fmt(p3)} in Phase 3`, rest && `${fmt(rest)} earlier`].filter(Boolean);
+    const parts = split;
     const upd = updated ? ` Updated ${prettyDate(updated)}.` : '';
     summary = !drugs ? `No drugs are in active ${shown} trials right now.${upd}`
       : `${fmt(drugs)} ${drugs === 1 ? 'drug is' : 'drugs are'} in active ${shown} trials${parts.length > 1 ? `: ${parts.join(', ')}` : ''}.${late ? ` The next Phase 3 result expected is ${late.drug}’s, ${late.when}.` : ''}${upd}`;
@@ -76,9 +80,10 @@ export function diseasePage(d, { user, side = '', updated = '', list = null, met
 </div>`;
       // Signed out: the top 10, then the sign-in box company pages use. Signed in: the rows given (whole list, or top 20 past the allowance).
       const rows = user ? list.programs : list.programs.slice(0, DISEASE_TOP);
-      const next = `/signin?next=${encodeURIComponent(`/diseases/${d.slug}`)}`;
+      const next = `/signin?all=1&next=${encodeURIComponent(`/diseases/${d.slug}`)}`;   // all=1: the reason kept on a new account (src/server.js cameFrom)
       const after = !user && drugs > rows.length
-        ? `<div class="offer"><h3>${drugs > DISEASE_CAP ? `See the top ${fmt(DISEASE_CAP)} of ${fmt(drugs)} drugs` : `See all ${fmt(drugs)} drugs`}</h3><p>Sign in free to see ${drugs > DISEASE_CAP ? 'them' : 'the whole list'}. No card, no password.</p><a class="btn primary" href="${esc(next)}">Sign in free</a></div>`
+        ? `<div class="offer"><h3>${drugs > DISEASE_CAP ? `See the top ${fmt(DISEASE_CAP)} of ${fmt(drugs)} drugs` : `See all ${fmt(drugs)} drugs`}</h3><p>Sign in free to see ${drugs > DISEASE_CAP ? 'them' : 'the whole list'}. No card, no password.</p><a class="btn primary" href="${esc(next)}" rel="nofollow">Sign in free</a></div>`
+        : more ? more   // Free, signed in: the list opens 50 at a time (src/server.js listCut)
         : user && !meter && drugs > rows.length ? `<p class="boxnote capnote">The top ${fmt(rows.length)} of ${fmt(drugs)}, still in development first. Open a sub-disease below for the rest.</p>` : '';
       const L = { area: list.area, stats: list.stats, programs: rows };
       drugsBox = meter + (drugs <= DISEASE_TOP
@@ -143,9 +148,9 @@ export function landscapePage(L, { user, paid = false, following = null, parts =
   return layout({
     // Another stage than the page's own is the same page filtered: its title says so, and search engines keep the plain one.
     // A landscape with its own search wording (seo, src/server.js PUBLIC) uses it on its own stage.
-    title: seo && phase_min === own_phase ? seo.title : `${title}${phase_min === own_phase ? '' : `, ${STAGE_OPTS[phase_min - 1][1].replace('Any', 'any')}`} | ${BRAND}`, user, side, active: 'land', noindex: phase_min !== own_phase, path: `/landscapes/${slug}`,
+    title: seo && phase_min === own_phase ? searchTitle(seo.title(s.programs.toLocaleString('en-US'), monthOf(L.data.trials))) : `${title}${phase_min === own_phase ? '' : `, ${STAGE_OPTS[phase_min - 1][1].replace('Any', 'any')}`} | ${BRAND}`, user, side, active: 'land', noindex: phase_min !== own_phase, path: `/landscapes/${slug}`,
     ld: [datasetLd({ name: title, desc: `${s.programs} ${L.area} drugs in active trials (${phShort}), each linked to its source.`, path: `/landscapes/${slug}`, updated: L.data.trials, keywords: [L.area, 'drug pipeline', 'competitive landscape', 'clinical trials'] }), crumbsLd([['Landscapes', '/landscapes'], [title, `/landscapes/${slug}`]])], image: `/img/og/landscapes/${slug}.png`,
-    desc: seo && phase_min === own_phase ? seo.desc(s.programs, prettyDate(L.data.trials)) : `${s.programs} ${L.area} drugs in active trials (${phShort}), each linked to its source. Updated ${prettyDate(L.data.trials)}.`,
+    desc: seo?.desc && phase_min === own_phase ? seo.desc(s.programs.toLocaleString('en-US'), stageCounts(s.by_phase), dayOf(L.data.trials)) : `${s.programs} ${L.area} drugs in active trials (${phShort}), each linked to its source. Updated ${prettyDate(L.data.trials)}.`,
     body: `<main class="wrap ds">
 ${flash ? `<div class="flash">${flash}</div>` : ''}
 <div class="crumbs"><a href="/landscapes">Landscapes</a> / ${esc(crumb)}</div>
@@ -199,7 +204,8 @@ const plain = x => x.short;
 const stageWords = pm => (pm >= 2 ? `Phase ${pm} and later` : 'Any phase');
 const checkedWords = st => (st.checked === st.programs ? `all ${st.programs} checked` : `${st.checked} of ${st.programs} checked`);
 // `browse`: { top: [{ name, slug, drugs }], total } for the "Browse by disease" box (step 20: links to the disease pages).
-export function landscapesIndexPage(list, { user, paid = false, side = '', browse = null } = {}) {
+// `targets`: [{ slug, name }] for the "Browse by target" box (step 20: links to the target pages search engines may list).
+export function landscapesIndexPage(list, { user, paid = false, side = '', browse = null, targets = [] } = {}) {
   const row = x => {
     const st = x.L.stats, n = st.next;
     const sub = [x.slug === 'pd1-vegf' ? x.plain : '', stageWords(x.phase_min || 2), checkedWords(st)].filter(Boolean).join(' · ');
@@ -224,6 +230,8 @@ ${user ? `<a class="boxfoot boxlink" href="${SEARCH_PATH}">${icon('search', 16)}
 ${browse?.top.length ? `<section class="box"><div class="boxhead">${icon('pulse')}<h2>Browse by disease<span class="count">${browse.total.toLocaleString('en-US')}</span></h2><a class="more" href="/diseases">All diseases</a></div>
 <ul class="dlinks">${browse.top.map(x => `<li><a class="plainlink" href="/diseases/${esc(x.slug)}">${esc(x.name)}</a>${x.drugs != null ? ` <span class="muted">${x.drugs}</span>` : ''}</li>`).join('')}</ul>
 <a class="boxfoot boxlink" href="/diseases">${icon('chevron', 16)}All ${browse.total.toLocaleString('en-US')} diseases, A to Z</a></section>` : ''}
+${targets.length ? `<section class="box"><div class="boxhead">${icon('pill')}<h2>Browse by target<span class="count">${targets.length}</span></h2></div>
+<ul class="dlinks">${targets.map(x => `<li><a class="plainlink" href="/targets/${esc(encodeURIComponent(x.slug))}">${esc(x.name)}</a></li>`).join('')}</ul></section>` : ''}
 ${user ? '' : requestForm()}
 </main>${side ? '' : footer()}${user ? '' : REQUEST_SCRIPT}
 <script>document.querySelectorAll('.lindex-t tr[data-href]').forEach(r => r.addEventListener('click', e => { if (!e.target.closest('a')) location.href = r.dataset.href; }));</script>`,

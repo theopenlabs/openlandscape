@@ -7,8 +7,8 @@ import { createHash, randomBytes } from 'node:crypto';
 
 const PORT = 8000 + Math.floor(Math.random() * 900), BASE = `http://localhost:${PORT}`;
 const DB_PATH = join(tempDir('ol-oauth-'), 'test.db');
-const REVIEWER = { email: 'reviewer@example.com', code: 'test-code-1234567' };
-const env = { ...process.env, PORT, DB_PATH, PUBLIC_URL: '', DASHBOARD_URL: '', COOKIE_DOMAIN: '', NODE_ENV: 'test', REVIEWER_EMAIL: REVIEWER.email, REVIEWER_CODE: REVIEWER.code, MCP_OPEN: '' };
+const REVIEWER = { email: 'reviewer@example.com', email2: 'reviewer2@example.com', code: 'test-code-1234567' };
+const env = { ...process.env, PORT, DB_PATH, PUBLIC_URL: '', DASHBOARD_URL: '', COOKIE_DOMAIN: '', NODE_ENV: 'test', REVIEWER_EMAIL: `${REVIEWER.email}, ${REVIEWER.email2}`, REVIEWER_CODE: REVIEWER.code, MCP_OPEN: '' };
 const srv = spawn(process.execPath, ['src/server.js'], { env, stdio: ['ignore', 'pipe', 'inherit'] });
 await new Promise((ok, fail) => { srv.stdout.on('data', d => /running on/.test(d) && ok()); srv.on('exit', c => fail(new Error('server exited ' + c))); });
 
@@ -63,6 +63,8 @@ try {
   r = await post('/auth/code', form({ email: REVIEWER.email, code: REVIEWER.code }), { Cookie: nextCookie });
   const session = cookieOf(r).split('; ').find(c => c.startsWith('op_session='));
   ok(r.status === 302 && session && r.headers.get('location') === consent, 'right reviewer code signs in and returns to the Allow page');
+  r = await post('/auth/code', form({ email: REVIEWER.email2.toUpperCase(), code: REVIEWER.code }), { Cookie: nextCookie });
+  ok(r.status === 302 && cookieOf(r).includes('op_session='), 'a second reviewer address in the list signs in with the same code');
 
   // ---- Allow page and code exchange ----
   r = await get(consent, { headers: { Cookie: session } });
@@ -110,14 +112,24 @@ try {
     ok(res.isError && /this month's 25 free lookups/.test(res.content[0].text) && /come back on 1 /.test(res.content[0].text), `Free: the 26th lookup this month is refused: ${res.content[0].text}`);
     db.prepare("UPDATE user SET plan='solo' WHERE id=?").run(uid);
     db.prepare("DELETE FROM usage WHERE user_id=? AND kind='mcp'").run(uid);
+    // A lookup from the AI app counts as being seen (the admin's "last seen", "came back" and "gone quiet").
+    db.prepare('UPDATE user SET last_seen=NULL WHERE id=?').run(uid);
+    await call();
+    ok(!!db.prepare('SELECT last_seen FROM user WHERE id=?').pluck().get(uid), 'a lookup from the AI app marks the account as seen');
+    db.prepare("DELETE FROM usage WHERE user_id=? AND kind='mcp'").run(uid);
     db.close();
   }
   r = await rpc('tools/list', {}, 'ola_not-a-real-token');
   ok(r.status === 401 && (r.headers.get('www-authenticate') || '').includes('error="invalid_token"'), 'bad token: 401 invalid_token');
 
   // ---- refresh rotation ----
+  const rw = new (await import('better-sqlite3')).default(DB_PATH);
+  rw.prepare("UPDATE oauth_token SET connected_at='2026-01-02 03:04:05' WHERE client_id=?").run(pub.client_id);   // approved long ago
   const t2 = await token({ grant_type: 'refresh_token', client_id: pub.client_id, refresh_token: t.refresh_token, resource: `${BASE}/mcp` });
   ok(t2.status === 200 && t2.refresh_token !== t.refresh_token, 'refresh gives a new pair');
+  const renewedAt = rw.prepare('SELECT connected_at FROM oauth_token WHERE token_hash=?').pluck().get(createHash('sha256').update(t2.refresh_token).digest('hex'));
+  rw.close();
+  ok(renewedAt === '2026-01-02 03:04:05', 'a renewed key keeps when the person first approved the app (Admin: "connected since")');
   const t3 = await token({ grant_type: 'refresh_token', client_id: pub.client_id, refresh_token: t.refresh_token });
   ok(t3.status === 400 && t3.error === 'invalid_grant', 'an old refresh token is refused with invalid_grant');
   ok((await rpc('tools/list', {}, t2.access_token)).status === 200, 'the new access token works');
@@ -132,7 +144,7 @@ try {
     { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: 'Basic ' + Buffer.from(`${conf.client_id}:${conf.client_secret}`).toString('base64') });
   ok(r.status === 200 && (await r.json()).access_token, 'confidential client signs in with HTTP Basic');
   r = await rpc('tools/list', {}, t2.access_token);
-  ok(r.status === 401, 'one AI app at a time: Claude signing in ends Claude Code\'s access');
+  ok(r.status === 200, 'Solo keeps up to 3 apps: Claude signing in leaves Claude Code connected');
   a = authorize(conf, 'https://claude.ai/api/mcp/auth_callback');
   c2 = (await a.go()).headers.get('location');
   back = new URL((await allow(c2, '0')).headers.get('location'));
@@ -161,6 +173,9 @@ try {
   const { aiSetupBox } = await import('../src/pages/connect.js');
   const box = aiSetupBox(BASE);
   ok(box.includes('Copy setup prompt') && box.includes(`${BASE}/mcp</code>`) && box.includes(`claude mcp add --transport http --scope user openlandscape ${BASE}/mcp`), 'setup box (app and /connect): setup prompt, keyless URL, Claude Code steps in the prompt');
+  const two = aiSetupBox(BASE, { ai: 'Claude and Copilot', paid: true }), one = aiSetupBox(BASE, { ai: 'Claude' });
+  ok(two.includes('are connected') && two.includes('Disconnect all') && two.includes('Up to 3 apps stay connected') && !two.includes('It replaces'), 'Settings, paid: names every connected app, up to 3');
+  ok(one.includes('is connected') && one.includes('It replaces Claude; Solo keeps up to 3 apps'), 'Settings, Free: a new app replaces the one connected');
   const md = await (await get('/setup.md')).text();
   ok(md.includes(`${BASE}/mcp`) && !md.includes('openlandscape.app') && md.includes('whoami'), '/setup.md is pointed at this site');
   ok((await get('/skill/SKILL.md')).status === 200, 'skill file still served');

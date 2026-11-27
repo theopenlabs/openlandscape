@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { stagePlain, milestonePlain, drugName, companyShort, creditLine, explainHTML, cleanAliases, shortDate } from '../web/table.js';
+import { stagePlain, milestonePlain, drugName, drugPath, companyShort, creditLine, explainHTML, cleanAliases, shortDate } from '../web/table.js';
 import { icon, logo } from '../web/icons.js';
 
 export const CARD_URI = 'ui://openlandscape/card-v1.html';
@@ -110,13 +110,13 @@ export function landscapeView(L, { site, link, cut, limit, total }) {
   };
 }
 export function drugView(D, { site }) {
-  const s = stageOf(D.stage.label), act = D.trials.filter(x => x.active), path = `/drugs/${encodeURIComponent(D.id)}`;
+  const s = stageOf(D.stage.label), act = D.trials.filter(x => x.active), path = drugPath(D.id);
   return {
     view: 'drug', title: drugName(D.name), id: D.id, aliases: cleanAliases(D.name, D.aliases).slice(0, 6).map(a => a.name),
     companies: D.companies.length ? D.companies.map(c => c.name) : cos(D.company).map(companyShort),
     how: howOf(D.explain, D.mechanism, D.curated), plain: D.explain?.plain || '', targets: D.targets.map(t => t.name),
     ...s, stage_url: D.stage.url || '', news: !!D.stage.news,
-    next: D.catalysts[0] ? next(D.catalysts[0], soonDate(D.catalysts[0].date)) : null,
+    next: D.next_catalyst ? next(D.next_catalyst, soonDate(D.next_catalyst.date)) : null,
     coming: D.catalysts.map(c => ({ label: c.label, what: milestonePlain(c.what), url: c.url || '', news: !!c.news, src: c.news ? 'press release' : 'ClinicalTrials.gov' })),
     tested_for: D.tested_for.slice(0, 8).map(x => ({ name: x.name, trials: x.trials })), tested_more: Math.max(0, D.tested_for.length - 8),
     active: act.length, total: D.trials.length,

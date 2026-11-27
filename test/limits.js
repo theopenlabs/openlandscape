@@ -17,6 +17,19 @@ const db = getDb();
 db.prepare("INSERT INTO user (email, plan) VALUES ('solo@x.test','solo'), ('free@x.test','free'), ('other@x.test','solo')").run();
 const [solo, free, other] = db.prepare('SELECT * FROM user ORDER BY id').all();
 
+// ---- the visitor's address behind Cloudflare ----
+ok(L.visitorIp('104.16.3.4', '198.51.100.7') === '198.51.100.7' && L.visitorIp('::ffff:162.158.1.1', '2001:db8::5') === '2001:db8::5' && L.visitorIp('2606:4700::1', '198.51.100.8') === '198.51.100.8', 'from Cloudflare: the visitor\'s own address');
+ok(L.visitorIp('203.0.113.9', '198.51.100.7') === '203.0.113.9' && L.visitorIp('127.0.0.1', '1.2.3.4') === '127.0.0.1', 'from anyone else, the header is ignored');
+ok(L.visitorIp('104.16.3.4', 'not an address') === '104.16.3.4' && L.visitorIp('104.16.3.4', '') === '104.16.3.4', 'a missing or broken header: the address it came from');
+
+// ---- crawlers Cloudflare has checked ----
+const META = 'meta-externalagent/1.1 (+https://developers.facebook.com/docs/sharing/webmasters/crawler)';
+ok(L.isVerifiedCrawler('true', META) && !L.isVerifiedCrawler('false', META) && !L.isVerifiedCrawler('', META) && !L.isVerifiedCrawler('true', ''), 'a crawler passes only with Cloudflare\'s "true"');
+const at9 = new Date('2026-11-25T09:00:00Z');
+let passed = 0;
+for (let i = 0; i < L.AI_PAGES_AN_HOUR + 5; i++) passed += L.isVerifiedCrawler('true', 'Applebot/0.1', at9) ? 1 : 0;
+ok(passed === L.AI_PAGES_AN_HOUR && L.isVerifiedCrawler('true', 'Applebot/0.1', new Date('2026-11-25T10:00:00Z')), 'at most 2,000 pages an hour each, then again the next hour');
+
 // ---- different drugs a day and in 30 days ----
 await quiet(async () => {
   ok(L.useDrugs(solo, ids(0, 1400)).ok, 'Solo: 1,400 new drugs open');

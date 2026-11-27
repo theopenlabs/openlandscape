@@ -287,7 +287,7 @@ export function appPage({ view = 'home', landscape = null, user, paid, followed,
   const keyRows = keys.length ? keys.map(k => `<div><code>${esc(k.prefix)}…</code><span class="muted small">created ${esc(k.created_at.slice(0, 10))}</span><span class="muted small">${k.revoked ? 'revoked' : k.last_used ? 'last used ' + esc(k.last_used.slice(0, 10)) : 'never used'}</span>${k.revoked ? '' : `<button class="btn sm" data-revoke="${k.id}" type="button">Revoke</button>`}</div>`).join('') : '<div class="muted">No keys yet.</div>';
   const mcp = `<section class="panel ds" id="p-mcp">
     ${pageHead('Connect your AI', 'Ask about any drug, trial or company from the AI app you already use. Every answer links to its source.')}
-    ${aiSetupBox(origin, { ai: connected?.app || ai, lookups: paid ? null : lookups, ask: mine && !mine.kind ? `Which ${heading(mine.query)} drugs read out in the next six months, and who makes them?` : undefined })}
+    ${aiSetupBox(origin, { ai: connected?.app || ai, paid, lookups: paid ? null : lookups, ask: mine && !mine.kind ? `Which ${heading(mine.query)} drugs read out in the next six months, and who makes them?` : undefined })}
     ${askBox()}
     <details class="box keys" id="manual"><summary class="boxhead">${icon('settings')}<h2>Keys for apps without sign-in</h2><span class="more"><span class="nophone">For scripts and apps that cannot sign in</span>${icon('chevron', 16)}</span></summary>
     <div class="keys-body">

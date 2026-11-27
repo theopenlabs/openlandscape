@@ -7,7 +7,6 @@
 // [id, display name, HQ country, ticker or '' (unknown) or 'private', registry sponsor-name patterns (lowercase substrings)]
 export const companies = [
   ['abbvie', 'AbbVie', 'US', 'ABBV', ['abbvie']],
-  ['aconcagua', 'Aconcagua Bio', '', '', ['aconcagua']],
   ['actimed', 'Actimed Therapeutics', 'GB', '', ['actimed']],
   ['alnylam', 'Alnylam', 'US', 'ALNY', ['alnylam']],
   ['alveus', 'Alveus Therapeutics', '', '', ['alveus']],
@@ -37,7 +36,7 @@ export const companies = [
   ['kailera', 'Kailera', 'US', 'KLRA', ['kailera']], // Nasdaq KLRA, SEC CIK 2096997 (EDGAR, checked 6 Nov 2026)
   ['ganlee', 'Gan & Lee', 'CN', '603087.SS', ['gan & lee', 'gan and lee']],
   ['carnot', 'Carnot Laboratories', 'MX', '', ['carnot']],
-  ['structure', 'Structure Therapeutics', 'US', 'GPCR', ['structure therapeutics', 'gasherbrum']],
+  ['structure', 'Structure Therapeutics', 'US', 'GPCR', ['structure therapeutics', 'gasherbrum', 'aconcagua']],   // Aconcagua Bio: "a wholly owned subsidiary of Structure Therapeutics" (registry sponsor name, NCT07815678)
   ['raynovent', 'Raynovent', 'CN', '', ['raynovent']],
   ['gubra', 'Gubra', 'DK', 'GUBRA.CO', ['gubra']],
   ['innon', 'HK inno.N', 'KR', '', ['inno.n']],
@@ -55,6 +54,7 @@ export const companies = [
   ['mankind', 'Mankind Pharma', 'IN', 'MANKIND.NS', ['mankind']],
   ['mindrank', 'MindRank AI', 'CN', 'private', ['mindrank']],
   ['neurobiogen', 'NeuroBiogen', 'KR', '', ['neurobiogen']],
+  ['scilex', 'Scilex', 'US', 'SCLX', ['scilex']],
   ['novo', 'Novo Nordisk', 'DK', 'NVO', ['novo nordisk']],
   ['unitedlabs', 'United Laboratories', 'CN', '3933.HK', ['united bio-technology', 'united laboratories']],
   ['palatin', 'Palatin', 'US', 'PTN', ['palatin']],
@@ -75,7 +75,7 @@ export const companies = [
 // [display name, companies, aliases ('?' suffix = merge unconfirmed), mechanism ('?' suffix = unconfirmed, '' = not yet classified), tags]
 export const drugs = [
   ['ABBV-295', ['abbvie'], [], '', ''],
-  ['ACCG-2671', ['aconcagua'], [], '', ''],
+  ['ACCG-2671', ['structure'], [], '', ''],
   ['(S)-pindolol benzoate', ['actimed'], [], '', 'other'],
   ['ALN-2232', ['alnylam'], [], 'siRNA, target not disclosed?', 'other sirna'],
   ['ALN-4324', ['alnylam'], [], 'siRNA, target not disclosed?', 'other sirna'],
@@ -139,7 +139,8 @@ export const drugs = [
   ['LUM-201', ['lumos'], ['ibutamoren'], 'Oral growth hormone secretagogue', 'other oral'],
   ['MKP10241', ['mankind'], [], '', ''],
   ['MDR-001', ['mindrank'], [], 'Oral small-molecule GLP-1', 'glp oral'],
-  ['KDS2010', ['neurobiogen'], [], 'MAO-B inhibitor?', 'other oral'],
+  // Scilex holds the worldwide licence since 2024; NeuroBiogen runs the trials.
+  ['KDS2010', ['neurobiogen', 'scilex'], [], 'MAO-B inhibitor?', 'other oral', 'https://scilexholding.gcs-web.com/news-releases/news-release-details/scilex-bio-controlling-interest-joint-venture-scilex-holding'],
   ['cagrilintide', ['novo'], ['NNC0174-0833'], 'Amylin', 'amylin'],   // code: EU trial 2022-502678-18-00
   ['CagriSema', ['novo'], ['cagrilintide + semaglutide', 'CagriSema (Cagrilintide B and Semaglutide I)'], 'Amylin + GLP-1', 'glp amylin'],
   ['amycretin', ['novo'], ['NNC0487-0111?', 'zenagamtide'], 'GLP-1 / amylin, one molecule', 'glp amylin'],

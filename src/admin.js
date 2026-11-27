@@ -3,11 +3,12 @@
 // People (help one person: give Solo free, emails off, sign out everywhere, delete), then the numbers: Growth, Interest, Money,
 // Health. Each page is a function of the database and the request ({ token, query, params }) returning HTML, or null for
 // "Not found"; each action takes ({ params, body, by }) and says where to go next. src/server.js checks access (isAdmin).
-import { statSync, statfsSync, readdirSync } from 'node:fs';
+import { readFileSync, statSync, statfsSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promises as dns } from 'node:dns';
 import { isIPv4 } from 'node:net';
 import { DB_PATH } from './db.js';
+import { track } from './analytics.js';
 import { esc } from '../web/table.js';
 import { icon, logo } from '../web/icons.js';
 import { BRAND, adminDoc, menuButton, themeSwitch } from './pages/shared.js';
@@ -18,6 +19,8 @@ import { DRUGS, PAGES } from './limits.js';
 import { LABEL as JOB_LABEL } from './jobrun.js';
 import { suggest } from './suggest.js';
 import { drug } from './query.js';
+import { gscEnabled, gscSummary } from './searchconsole.js';
+import { posthogGrowth, phReadEnabled, phLinks } from './posthogstats.js';
 
 export const FOUNDING_PLACES = 50;
 const PRICE = { solo: 49, solo_year: 490 / 12 };   // monthly revenue per plan, dollars
@@ -28,7 +31,11 @@ const DUE_HOURS = 48;                               // an item waiting longer is
 const CAME = { 'follow:drug': 'Follow on a drug page', 'follow:company': 'Follow on a company page', 'follow:landscape': 'Follow on a landscape',
   'follow:solo': 'Choose Solo in a Follow box', pricing: 'Choose Solo on Pricing', 'shared:landscape': 'A shared landscape', 'shared:search': 'A shared search link',
   'landing:search': 'The landing page search', signin: 'Start free or Sign in', other: 'Another page', '': 'Not recorded (older accounts)' };
-export const cameLabel = c => CAME[c ?? ''] || (/^ai:/.test(c) ? `AI app: ${c.slice(3)}` : /^pagelimit:/.test(c) ? `Page limit, ${c.slice(10)} page` : c);
+// From a drug, company, target, disease or landscape page (src/server.js cameFrom). "pagelimit:" is what all of these were kept
+// as until 23 Nov 2026, whatever the reason, so it reads as what we know: they signed in from such a page.
+const PAGE_WHY = { list: 'See all drugs on', limit: 'Page limit on', page: 'Signed in from', pagelimit: 'Signed in from' };
+const PAGE_KIND = { drugs: 'drug', companies: 'company', targets: 'target', diseases: 'disease', landscapes: 'landscape' };
+export const cameLabel = c => CAME[c ?? ''] || (/^ai:/.test(c) ? `AI app: ${c.slice(3)}` : PAGE_WHY[c.split(':')[0]] ? `${PAGE_WHY[c.split(':')[0]]} a ${PAGE_KIND[c.split(':')[1]] || 'data'} page` : c);
 export function funnel(db, days) {
   const has = (sql) => `sum(CASE WHEN EXISTS (${sql}) THEN 1 ELSE 0 END)`;
   return db.prepare(`SELECT coalesce(u.came_from, '') AS came_from, count(*) AS accounts,
@@ -58,8 +65,9 @@ const dDay = s => { if (!s) return ''; const d = toDate(day(s)); return `${WD[d.
 const dTime = s => (s ? `${dShort(s)} ${String(s).slice(11, 16)}` : '');                                                              // 17 Nov 14:02
 const stripeUrl = (path, live) => `https://dashboard.stripe.com/${live ? '' : 'test/'}${path}`;
 const KIND = { landscape: 'Opened a landscape', search: 'Searched', search_none: 'Search found nothing', mcp: 'AI app asked', csv: 'Downloaded a CSV',
-  checkout: 'Pressed Choose Solo', drugs_stopped: 'Stopped by the drug allowance', drugs_alert: 'Near the drug allowance', follow: 'Followed', slide: 'Made a slide' };
+  checkout: 'Pressed Choose Solo', page: 'Opened a page', drugs_stopped: 'Stopped by the drug allowance', drugs_alert: 'Near the drug allowance', follow: 'Followed', slide: 'Made a slide' };
 const MAIL = { welcome: 'Welcome', hello: 'Hello (at sign-up)', news: 'Big news (Free)', upgrade: 'Thank you for Solo', monday: 'Monday email',
+  checkin_used: 'Check-in from Lush: did it help', checkin_quiet: 'Check-in from Lush: did it work', checkin_limit: 'Check-in from Lush: limit, Solo given',
   signin: 'Sign-in email', talk: 'Talk to us (to us)', admin: 'Note to us', other: 'Other' };
 const TROUBLE = { payment_failed: 'Payment failed', cancel_planned: 'Cancelled', ended: 'Solo ended' };
 const clientName = info => { try { return JSON.parse(info || '{}').client_name || 'An app'; } catch { return 'An app'; } };
@@ -121,8 +129,8 @@ const NAV = [['', 'Today', 'home'], ['/people', 'People', 'user'], ['/review', '
 const NUMBERS = [['/growth', 'Growth', 'pulse'], ['/interest', 'Interest', 'search'], ['/money', 'Money', 'card'], ['/health', 'Health', 'database']];
 function sidebar(db, here, token) {
   const counts = { '': needs(db, token).length, '/review': (c => (c ? n(c) : ''))(reviewSummary(db).total), '/money': dollars(mrr(payers(db).filter(p => p.live === 1))),
-    '/growth': (c => (c ? `${n(c)} new` : ''))(cohort(db, '-7 days', '+1 day').length),
-    '/interest': (c => (c ? n(c) : ''))(db.prepare("SELECT count(DISTINCT lower(detail)) FROM usage WHERE kind='search_none' AND at >= datetime('now','-7 days')").pluck().get()),
+    '/growth': (c => (c ? `${n(c)} new` : ''))(cohort(db, addDays(isoDay(), -6), isoDay()).length),
+    '/interest': (c => (c ? n(c) : ''))(new Set(db.prepare("SELECT lower(x.detail) AS d, u.email, u.test FROM usage x JOIN user u ON u.id=x.user_id WHERE x.kind='search_none' AND date(x.at) >= date('now','-6 days')").all().filter(notAdmin).map(r => r.d)).size),
     '/health': healthChecks(db).some(c => c.state === 'bad') ? dotHtml('bad', 'Something needs a look') : dotHtml('ok', 'Everything is working') };
   const it = ([p, label, ic]) => `<a class="it${p === here ? ' on' : ''}" href="${link(token, p)}"${p === here ? ' aria-current="page"' : ''}>${icon(ic)}<span class="t">${label}</span>${counts[p] ? `<span class="n">${counts[p]}</span>` : ''}</a>`;
   return `<aside class="side">
@@ -134,8 +142,8 @@ function sidebar(db, here, token) {
   <div class="side-foot"><div class="it themerow">${icon('contrast')}<span class="t">Theme</span>${themeSwitch()}</div><a class="it" href="/app">${icon('arrow')}<span class="t">Back to ${BRAND}</span></a></div></div>
 </aside>`;
 }
-function shell(db, title, here, body, token) {
-  return adminDoc({ title: `${title} | Admin | ${BRAND}`, side: sidebar(db, here, token), body: `<section class="panel on ds adm">${body}</section>` });
+function shell(db, title, here, body, token, cls = '') {
+  return adminDoc({ title: `${title} | Admin | ${BRAND}`, side: sidebar(db, here, token), body: `<section class="panel on ds adm${cls ? ' ' + cls : ''}">${body}</section>` });
 }
 
 // ---------- shared counts ----------
@@ -160,9 +168,16 @@ function personLine(db, u) {
   const lands = db.prepare("SELECT detail FROM usage WHERE user_id=? AND kind='landscape' GROUP BY lower(detail) ORDER BY max(at) DESC LIMIT 3").pluck().all(u.id);
   const searches = db.prepare("SELECT count(*) FROM usage WHERE user_id=? AND kind='search'").pluck().get(u.id);
   const ai = db.prepare("SELECT count(*) FROM usage WHERE user_id=? AND kind='mcp'").pluck().get(u.id);
-  const used = [lands.length ? `Used ${lands.map(l => l.replace(/^./, c => c.toUpperCase())).join(', ')}` : '', searches ? plural(searches, 'search', 'searches') : '', ai ? plural(ai, 'AI question') : ''].filter(Boolean);
-  const how = /^ai:/.test(u.came_from || '') ? ` inside ${u.came_from.slice(3)}` : u.first_ref && u.first_ref !== 'direct' ? ` through ${sourceName(u.first_ref)}` : u.first_ref === 'direct' ? ' by typing the address' : '';
+  const seen = db.prepare('SELECT count(*) FROM drug_seen WHERE user_id=?').pluck().get(u.id);
+  const used = [lands.length ? `Used ${lands.map(l => l.replace(/^./, c => c.toUpperCase())).join(', ')}` : '', searches ? plural(searches, 'search', 'searches') : '', ai ? plural(ai, 'AI question') : '',
+    readWords(db, u.id), seen ? `saw ${plural(seen, 'drug')} in lists and pages` : ''].filter(Boolean);
+  const how = /^ai:/.test(u.came_from || '') ? ` inside ${u.came_from.slice(3)}` : refOf(u) && refOf(u) !== 'direct' ? ` through ${sourceName(refOf(u))}` : refOf(u) === 'direct' ? ' directly' : '';
   return `Joined ${dayWords(u.created_at)}${how}. ${used.length ? used.join(', ').replace(/^./, c => c.toUpperCase()) : 'Nothing used yet'}.`;
+}
+// The pages an account opened signed in (usage 'page', kept since 23 Nov 2026), newest first, in words: "read Disease: Obesity, Company: Amgen and 4 more pages".
+function readWords(db, id, verb = 'read') {
+  const pages = db.prepare("SELECT detail FROM usage WHERE user_id=? AND kind='page' GROUP BY detail ORDER BY max(at) DESC").pluck().all(id);
+  return pages.length ? `${verb} ${pages.slice(0, 2).map(p => pageLabel(db, p)).join(', ')}${pages.length > 2 ? ` and ${plural(pages.length - 2, 'more page')}` : ''}` : '';
 }
 // A site's host in words: google.com → Google.
 const SOURCE_NAMES = { 'google.com': 'Google', 'bing.com': 'Bing', 'duckduckgo.com': 'DuckDuckGo', 'linkedin.com': 'LinkedIn', 'lnkd.in': 'LinkedIn', 'news.ycombinator.com': 'Hacker News',
@@ -275,8 +290,10 @@ function today(db, { token, query }) {
   // One line per day, the last 14 days.
   const since = "date('now','-13 days')";
   const group = (sql) => db.prepare(sql).all().reduce((a, r) => ((a[r.d] ||= []).push(r), a), {});
-  const users = group(`SELECT date(created_at) AS d, came_from FROM user WHERE created_at >= ${since} AND coalesce(test,0)=0`);
-  const visits = Object.fromEntries(db.prepare(`SELECT day AS d, count(DISTINCT visitor) AS c FROM page_view WHERE day >= ${since} GROUP BY day`).all().map(r => [r.d, r.c]));
+  // People: without test accounts and the admins' own, as on Growth. Visitors: people not signed in, as Growth's visits.
+  const accounts = db.prepare('SELECT id, email, test, came_from, created_at, last_seen FROM user').all().filter(notAdmin), week = addDays(isoDay(), -6);
+  const users = accounts.filter(u => day(u.created_at) >= addDays(isoDay(), -13)).reduce((a, u) => ((a[day(u.created_at)] ||= []).push(u), a), {});
+  const visits = Object.fromEntries(db.prepare(`SELECT day AS d, count(DISTINCT visitor) AS c FROM page_view WHERE day >= ${since} AND signed_in=0 GROUP BY day`).all().map(r => [r.d, r.c]));
   const pays = group(`SELECT date(created_at) AS d, plan, amount, currency, livemode FROM payment WHERE created_at >= ${since}`);
   const trouble = group(`SELECT date(at) AS d, kind FROM billing_event WHERE at >= ${since}`);
   const stopped = Object.fromEntries(db.prepare(`SELECT day AS d, count(*) AS c FROM visitor_day WHERE day >= ${since} AND stopped > 0 GROUP BY day`).all().map(r => [r.d, r.c]));
@@ -303,8 +320,8 @@ ${flash(query)}${notices}
 ${box('Needs you', 'check', rows(items, 'Nothing needs you. All done.') + testLine, { count: items.length, more: `<a class="more" href="${link(token, '', { done: 1 })}#done">Done lately</a>` })}
 ${doneBox}
 <div class="stats">
-${stat('New people, 7 days', `<a href="${link(token, '/growth')}">${n(one("SELECT count(*) FROM user WHERE created_at >= datetime('now','-7 days') AND coalesce(test,0)=0"))}</a>`, `${n(one("SELECT count(*) FROM user WHERE created_at >= date('now')"))} today, ${n(one('SELECT count(*) FROM user'))} in all`)}
-${stat('Used it, 7 days', `<a href="${link(token, '/growth')}">${n(one("SELECT count(*) FROM user WHERE last_seen >= datetime('now','-7 days') AND coalesce(test,0)=0"))}</a>`, `of ${plural(one('SELECT count(*) FROM user WHERE coalesce(test,0)=0'), 'account')}`)}
+${stat('New people, 7 days', `<a href="${link(token, '/growth')}">${n(accounts.filter(u => day(u.created_at) >= week).length)}</a>`, `${n(accounts.filter(u => day(u.created_at) === isoDay()).length)} today, ${n(accounts.length)} in all`)}
+${stat('Seen, 7 days', `<a href="${link(token, '/growth')}">${n(accounts.filter(u => day(u.last_seen) >= week).length)}</a>`, `of ${plural(accounts.length, 'account')}, on the website or through an AI app`)}
 ${stat('Paying', `<a href="${link(token, '/money')}">${n(real.length)}</a>`, `${dollars(mrr(real))} a month${test.length ? `, ${n(test.length)} more on test` : ''}`)}
 ${stat('Founding places', `<a href="${link(token, '/money')}">${n(one('SELECT count(*) FROM user WHERE founding=1'))}</a>`, `of ${FOUNDING_PLACES} used`)}
 </div>
@@ -323,9 +340,9 @@ function people(db, { token, query }) {
   const q = String(query.q || '').trim().slice(0, 100);
   const list = db.prepare(`${PEOPLE_SQL} WHERE u.email LIKE ? ORDER BY u.created_at DESC, u.id DESC LIMIT 500`).all(`%${q.replace(/[%_]/g, '')}%`);
   const all = db.prepare('SELECT count(*) FROM user').pluck().get(), t = isoDay();
-  const seen = u => (day(u.last_seen) === t ? 'seen today' : u.last_seen && day(u.last_seen) > day(u.created_at) ? `seen ${ago(u.last_seen)}` : hoursSince(u.created_at) > 24 ? 'never came back' : '');
+  const seen = u => (day(u.last_seen) === t ? 'seen today' : u.last_seen && hoursSince(u.created_at) - hoursSince(u.last_seen) >= BACK_HOURS ? `seen ${ago(u.last_seen)}` : hoursSince(u.created_at) > 24 ? 'never came back' : '');
   const line = u => [esc(dShort(u.created_at)), `<a href="${link(token, '/people/' + u.id)}">${esc(u.email)}</a>`, [esc(planWords(u)), esc(howFound(u)), esc(seen(u)),
-    u.searches ? `searched ${plural(u.searches, 'time')}` : '', u.follows ? `follows ${n(u.follows)}` : '',
+    u.searches ? plural(u.searches, 'different search', 'different searches') : '', u.follows ? `follows ${n(u.follows)}` : '',
     u.trouble ? red(esc((TROUBLE[u.trouble] || u.trouble).toLowerCase())) : '', u.mailfails ? red(`${plural(u.mailfails, 'email')} did not send`) : ''].filter(Boolean).join(' · ')];
   const body = `${head('People', `${plural(all, 'account')}, newest first. Open one to see what they did or to change their account.`)}
 ${flash(query)}
@@ -339,7 +356,7 @@ function person(db, { token, params, query }) {
   if (!u) return null;
   const cap = u.plan && u.plan !== 'free' ? DRUGS.paid : DRUGS.free;
   const seen30 = db.prepare("SELECT count(*) FROM drug_seen WHERE user_id=? AND first_day >= date('now','-29 days')").pluck().get(u.id);
-  const apps = db.prepare("SELECT c.info, min(t.created_at) AS since FROM oauth_token t LEFT JOIN oauth_client c ON c.client_id=t.client_id WHERE t.user_id=? GROUP BY t.client_id").all(u.id);
+  const apps = db.prepare("SELECT c.info, min(coalesce(t.connected_at, t.created_at)) AS since FROM oauth_token t LEFT JOIN oauth_client c ON c.client_id=t.client_id WHERE t.user_id=? GROUP BY t.client_id").all(u.id);
   const follows = db.prepare('SELECT query FROM saved_landscape WHERE user_id=? ORDER BY id').pluck().all(u.id);
   const pays = db.prepare('SELECT * FROM payment WHERE user_id=? OR lower(email)=lower(?) ORDER BY id DESC').all(u.id, u.email);
   const sessions = db.prepare("SELECT count(*) FROM session WHERE user_id=? AND (expires_at IS NULL OR expires_at > datetime('now'))").pluck().get(u.id);
@@ -347,9 +364,9 @@ function person(db, { token, params, query }) {
   const paysStripe = u.plan !== 'free' && !u.solo_until;
 
   // One sentence: when and how they came, what they did, whether they paid, the allowance.
-  const did = [u.searches ? `searched ${plural(u.searches, 'time')}` : 'has not searched', follows.length ? `follows ${esc(follows.slice(0, 3).join(', '))}${follows.length > 3 ? ` and ${n(follows.length - 3)} more` : ''}` : '',
+  const did = [u.searches ? `made ${plural(u.searches, 'different search', 'different searches')}` : 'has not searched', follows.length ? `follows ${esc(follows.slice(0, 3).join(', '))}${follows.length > 3 ? ` and ${n(follows.length - 3)} more` : ''}` : '',
     paid ? `paid ${esc(money(paid))} in all` : pays.length ? 'paid only in test' : 'has not paid'].filter(Boolean);
-  const intro = `Joined ${esc(dDay(u.created_at))}${howFound(u) ? ' ' + esc(howFound(u)) : ''}. ${did.join(', ').replace(/^./, c => c.toUpperCase())}. ${n(seen30)} of ${n(cap.month)} drugs this month.${u.last_seen ? ` Last seen ${esc(ago(u.last_seen))}.` : ''}`;
+  const intro = `Joined ${esc(dDay(u.created_at))}. ${did.join(', ').replace(/^./, c => c.toUpperCase())}. ${n(seen30)} of ${n(cap.month)} drugs this month.${u.last_seen ? ` Last seen ${esc(ago(u.last_seen))}.` : ''}`;
 
   const until = addDays(isoDay(), 30);
   const dateField = v => `<input class="input" type="date" name="until" value="${esc(v)}" min="${addDays(isoDay(), 1)}" aria-label="Solo free until" style="width:150px">`;
@@ -362,10 +379,16 @@ function person(db, { token, params, query }) {
       : { dt: 'Plan', dd: '<b>Free</b>', d: 'Give Solo for free until a date; it goes back to Free by itself. Paid plans change in Stripe.',
         acts: act(token, `/people/${u.id}/solo`, 'Give Solo free', { fields: dateField(until) }) };
   const mails = `Monday email ${u.digest_off ? 'off' : 'on'}, big news ${u.news_off ? 'off' : 'on'}`;
-  const account = [planRow,
+  // How they joined, on its own row: why the account was made (cameLabel), then the site that sent them and their first page.
+  const joinRow = { dt: 'How they joined', dd: `<b>${esc(cameLabel(u.came_from))}</b>`,
+    d: `Came from: ${esc(sourceOf(u))}.${aiApp(u) ? '' : ` First page: ${esc(firstPage(db, u) || 'not recorded')}.`}` };
+  const account = [joinRow, planRow,
     { dt: 'Emails', dd: esc(mails), d: u.mailfails ? red(`${plural(u.mailfails, 'email')} to them did not send`) : '', acts: u.digest_off && u.news_off ? '' : act(token, `/people/${u.id}/emails-off`, 'Turn all off') },
     { dt: 'Signed in', dd: `${sessions ? `${plural(sessions, 'browser')}` : 'Not signed in anywhere'}${apps.length ? `, ${esc(apps.map(a => clientName(a.info)).join(', '))} connected since ${esc(dShort(apps[0].since))}` : ''}`,
       d: apps.length ? 'Signing out does not cut off a connected AI app.' : '', acts: sessions ? act(token, `/people/${u.id}/signout`, 'Sign out everywhere') : '' },
+    // PostHog knows them only by this number (src/analytics.js); /person/<id> opens in the signed-in PostHog project.
+    { dt: 'PostHog', dd: `u${u.id}`, d: 'Their visits, clicks and events. Someone in Europe who never pressed Accept shows only the events our server sends.',
+      acts: process.env.POSTHOG_KEY ? `<span class="ra"><a class="btn sm" href="https://eu.posthog.com/person/u${u.id}">PostHog</a></span>` : '' },
     { dt: 'Test account', dd: u.test ? 'Yes: left out of Today and every number' : 'No', acts: act(token, `/people/${u.id}/test`, u.test ? 'Not a test account' : 'Mark as test account', { fields: `<input type="hidden" name="back" value="person"><input type="hidden" name="test" value="${u.test ? 0 : 1}">` }) }];
   const timeline = db.prepare(`SELECT at, kind, detail FROM usage WHERE user_id=?
     UNION ALL SELECT created_at, 'follow', CASE WHEN kind IS NULL THEN query ELSE kind || ': ' || query END FROM saved_landscape WHERE user_id=?
@@ -375,9 +398,10 @@ function person(db, { token, params, query }) {
     UNION ALL SELECT sent_at, 'mail', kind FROM mail_log WHERE user_id=?
     UNION ALL SELECT sent_at, 'mail', 'monday' FROM digest_log WHERE user_id=?
     UNION ALL SELECT at, 'mailfail', kind || ': ' || coalesce(error,'') FROM mail_fail WHERE user_id=?
-    ORDER BY 1 DESC LIMIT 300`).all(u.id, u.id, u.id, u.email, u.email, u.id, u.id, u.id, u.id);
-  const label = k => KIND[k] || { paid: 'Paid', ai: 'Connected an AI app', follow: 'Followed', mail: 'Got an email', mailfail: red('Email did not send') }[k] || (/^billing:/.test(k) ? TROUBLE[k.slice(8)] || k : k);
-  const detail = r => (r.kind === 'paid' ? (() => { const [p, a, c, ...t] = String(r.detail).split(' '); return `${p} ${money(a, c)} ${t.join(' ')}`; })() : r.kind === 'mail' ? MAIL[r.detail] || r.detail : r.detail || '');
+    UNION ALL SELECT first_day, 'drugs_seen', count(*) FROM drug_seen WHERE user_id=? GROUP BY first_day
+    ORDER BY 1 DESC LIMIT 300`).all(u.id, u.id, u.id, u.email, u.email, u.id, u.id, u.id, u.id, u.id);
+  const label = k => KIND[k] || { paid: 'Paid', drugs_seen: 'Saw new drugs', ai: 'Connected an AI app', follow: 'Followed', mail: 'Got an email', mailfail: red('Email did not send') }[k] || (/^billing:/.test(k) ? TROUBLE[k.slice(8)] || k : k);
+  const detail = r => (r.kind === 'paid' ? (() => { const [p, a, c, ...t] = String(r.detail).split(' '); return `${p} ${money(a, c)} ${t.join(' ')}`; })() : r.kind === 'mail' ? MAIL[r.detail] || r.detail : r.kind === 'page' ? pageLabel(db, r.detail) : r.kind === 'drugs_seen' ? `${plural(+r.detail, 'drug')} in lists, pages and answers that day` : r.detail || '');
   const body = `<p class="crumbs"><a href="${link(token, '/people')}">People</a></p>
 ${head(esc(u.email), '', intro)}
 ${flash(query)}
@@ -391,7 +415,7 @@ ${box('What they did', 'pulse', feed(timeline.map(r => [esc(dTime(r.at)), label(
 // ---------- Delete an account and its data ----------
 // Every table that holds a person's account number or email. A test (test/admin-pages.js) checks that every table with a
 // user_id or email column is listed here or in KEPT, so a new table cannot be missed.
-export const USER_TABLES = ['session', 'api_key', 'oauth_code', 'oauth_token', 'usage', 'drug_seen', 'saved_landscape', 'payment', 'digest_log', 'digest_item', 'mail_log', 'mail_fail', 'follow_up'];
+export const USER_TABLES = ['session', 'api_key', 'oauth_code', 'oauth_token', 'usage', 'drug_seen', 'seen_day', 'saved_landscape', 'payment', 'digest_log', 'digest_item', 'mail_log', 'mail_fail', 'follow_up'];
 export const EMAIL_TABLES = ['login_token', 'area_request', 'payment', 'billing_event', 'mail_fail'];
 export const KEPT = ['deleted_account'];   // the one line that says an account was deleted (no email)
 export function deleteAccount(db, id, by = '') {
@@ -455,6 +479,7 @@ export const ACTIONS = {
   '/admin/people/:id/test': (db, { params, body }) => {
     const on = body.test === '1' ? 1 : 0;
     if (!db.prepare('UPDATE user SET test=? WHERE id=?').run(on, +params.id).changes) return null;
+    track(+params.id, '$set', {}, { set: { test_account: !!on } });   // PostHog's "Filter out internal and test users" reads it
     return body.back === 'person' ? back(+params.id, 'ok', on ? 'test' : 'untest') : ['', { ok: on ? 'test' : 'untest' }];
   },
   '/admin/people/:id/solo': (db, { params, body }) => {
@@ -532,22 +557,38 @@ const countryName = c => { try { return c ? COUNTRY.of(c) : ''; } catch { return
 // accounts made in the period, without the admins' own (ADMIN_EMAILS). Each is followed through five steps.
 const adminSet = () => new Set(String(process.env.ADMIN_EMAILS || '').split(',').map(e => e.trim().toLowerCase()).filter(Boolean));
 const notAdmin = u => !u.test && !adminSet().has(String(u.email).toLowerCase());   // admins' own and test accounts
+// Came back: seen again this long after joining. Not "on a later day": days here end at midnight UTC, the middle of an American
+// afternoon, so one sitting across it read as coming back (until 23 Nov 2026).
+const BACK_HOURS = 12;
+// Used it, by reading: more different drugs seen signed in (lists, pages, landscapes, downloads, AI answers: drug_seen) than the
+// top 20 anyone sees signed out. Which pages one account opened is not kept, only the drugs it saw.
+const READ_DRUGS = 20;
 const REAL_AI = "(x.kind='mcp' AND x.detail NOT LIKE 'whoami%' AND x.detail NOT LIKE 'show %')";
 const PERSON_SQL = `SELECT u.*,
-    (SELECT count(*) FROM usage x WHERE x.user_id=u.id AND (x.kind IN ('landscape','search','csv','follow') OR ${REAL_AI})) AS acts,
-    EXISTS (SELECT 1 FROM usage x WHERE x.user_id=u.id AND (x.kind='landscape' OR ${REAL_AI})) AS opened,
-    (date(u.last_seen) > date(u.created_at) OR EXISTS (SELECT 1 FROM usage x WHERE x.user_id=u.id AND date(x.at) > date(u.created_at))) AS back,
+    (SELECT count(*) FROM usage x WHERE x.user_id=u.id AND (x.kind IN ('landscape','search','csv','follow','page') OR ${REAL_AI})) AS acts,
+    EXISTS (SELECT 1 FROM usage x WHERE x.user_id=u.id AND (x.kind IN ('landscape','page') OR ${REAL_AI})) AS opened,
+    (u.last_seen >= datetime(u.created_at, '+${BACK_HOURS} hours') OR EXISTS (SELECT 1 FROM usage x WHERE x.user_id=u.id AND x.at >= datetime(u.created_at, '+${BACK_HOURS} hours'))) AS back,
+    (SELECT count(*) FROM drug_seen s WHERE s.user_id=u.id) AS seen,
+    (SELECT max(at) FROM usage x WHERE x.user_id=u.id AND x.kind='drugs_stopped') AS stopped,
     EXISTS (SELECT 1 FROM usage x WHERE x.user_id=u.id AND x.kind='checkout') AS checkout,
     EXISTS (SELECT 1 FROM payment p WHERE p.user_id=u.id AND p.livemode=1 AND p.plan NOT LIKE 'custom%') AS paid,
     (SELECT count(*) FROM usage x WHERE x.user_id=u.id AND ${REAL_AI}) AS ai
   FROM user u`;
-// The steps one account reached: [used it, came back, checkout, paid]. Used it: opened a landscape (or asked an AI app) and did one more thing.
-const stepsOf = u => [u.opened && u.acts >= 2 ? 1 : 0, u.back ? 1 : 0, u.checkout ? 1 : 0, u.paid ? 1 : 0];
-const cohort = (db, from, to) => db.prepare(`${PERSON_SQL} WHERE u.created_at >= datetime('now', ?) AND u.created_at < datetime('now', ?) ORDER BY u.created_at DESC`).all(from, to).filter(notAdmin);
-const visitCount = (db, fromDay, toDay) => db.prepare("SELECT count(*) FROM (SELECT DISTINCT day, visitor FROM page_view WHERE day >= date('now', ?) AND day < date('now', ?))").pluck().get(fromDay, toDay);
-// Where someone came from, in words: an AI app, a site, typing the address.
+// The steps one account reached: [used it, came back, checkout, paid]. Used it: opened a landscape or a page (or asked an AI app) and
+// did one more thing, or saw more than READ_DRUGS drugs (accounts from before pages were kept, 23 Nov 2026).
+const stepsOf = u => [(u.opened && u.acts >= 2) || u.seen > READ_DRUGS ? 1 : 0, u.back ? 1 : 0, u.checkout ? 1 : 0, u.paid ? 1 : 0];
+// Accounts made on the days from..to (UTC days, both included): the same days as the visits and the dates in the page's heading.
+const cohort = (db, from, to) => db.prepare(`${PERSON_SQL} WHERE date(u.created_at) >= ? AND date(u.created_at) <= ? ORDER BY u.created_at DESC`).all(from, to).filter(notAdmin);
+// A visit: one visitor on one day who opened at least one page signed out. Members at work in the dashboard are not visits
+// (until 23 Nov 2026 they were, and read as "visits that ended without an account").
+const visitCount = (db, from, to) => db.prepare('SELECT count(*) FROM (SELECT DISTINCT day, visitor FROM page_view WHERE day >= ? AND day <= ? AND signed_in=0)').pluck().get(from, to);
+const DIRECT = 'Direct (typed, bookmark, email or app)';   // no site sent them, or the browser did not say which
+// Where someone came from, in words: an AI app, a site, or directly.
 const aiApp = u => (/^ai:/.test(u.came_from || '') ? u.came_from.slice(3) : '');
-const sourceOf = u => (aiApp(u) ? `${aiApp(u)} (AI app)` : !u.first_ref ? 'Not recorded' : u.first_ref === 'direct' ? 'Typed the address or a bookmark' : sourceName(u.first_ref));
+// Until 23 Nov 2026 an account made through the dashboard's sign-in page got that page as its first page and "direct" as its
+// source (src/visits.js): those say nothing about where the person came from, so they read as not recorded.
+const refOf = u => (u.first_ref === 'direct' && /^\/(signin|auth\/)/.test(u.first_page || '') ? '' : u.first_ref || '');
+const sourceOf = u => (aiApp(u) ? `${aiApp(u)} (AI app)` : !refOf(u) ? 'Not recorded' : refOf(u) === 'direct' ? DIRECT : sourceName(refOf(u)));
 // Kinds of page, for the first page someone saw.
 const KINDS = [[/^\/$/, 'Home page', 'Home page'], [/^\/diseases\//, 'Disease pages', 'Disease'], [/^\/landscapes\/./, 'Landscape pages', 'Landscape'], [/^\/companies\//, 'Company pages', 'Company'],
   [/^\/drugs\//, 'Drug pages', 'Drug'], [/^\/targets\//, 'Target pages', 'Target'], [/^\/pricing/, 'Pricing', 'Pricing'], [/./, 'Other pages', '']];
@@ -555,12 +596,13 @@ const kindOf = p => KINDS.find(([re]) => re.test(p || '')) || KINDS[KINDS.length
 function pageName(db, p) {
   const [, kind, id] = String(p || '').split('/'), raw = decodeURIComponent(id || '');
   const look = kind === 'drugs' ? db.prepare('SELECT name FROM program WHERE id=?').pluck().get(raw) : kind === 'companies' ? db.prepare('SELECT name FROM company WHERE id=?').pluck().get(raw) : '';
-  const words = { search: 'Search', connect: 'Connect your AI', app: 'The app', landscapes: 'All landscapes', talk: 'Talk to us', signin: 'Sign in' };
+  const words = { search: 'Search', connect: 'MCP', app: 'The app', landscapes: 'All landscapes', talk: 'Talk to us', signin: 'Sign in' };
   return look || (raw ? raw.replace(/[-_]+/g, ' ').replace(/^./, c => c.toUpperCase()) : words[kind] || p);
 }
+const pageLabel = (db, p) => { const one = kindOf(p)[2]; return one ? `${one}: ${pageName(db, p)}` : pageName(db, p); };   // Disease: Obesity
 function firstPage(db, u) {
   if (aiApp(u)) return `Joined inside ${aiApp(u)}`;
-  if (!u.first_page) return '';
+  if (!u.first_page || !refOf(u)) return '';
   const one = kindOf(u.first_page)[2];
   return one && !['Home page', 'Pricing'].includes(one) ? `${one}: ${pageName(db, u.first_page)}` : one || 'Another page';
 }
@@ -571,145 +613,322 @@ function whereNow(db, u) {
   if (checkout) return used ? 'Left at checkout' : 'Opened checkout before using it';
   const lands = db.prepare("SELECT detail FROM usage WHERE user_id=? AND kind='landscape' GROUP BY lower(detail) ORDER BY max(at) DESC LIMIT 2").pluck().all(u.id).map(l => l.replace(/^./, c => c.toUpperCase()));
   const searches = db.prepare("SELECT count(*) FROM usage WHERE user_id=? AND kind='search'").pluck().get(u.id);
+  // Stopped on Free and since given Solo by hand: say both, so nobody reads them as still stuck at the allowance.
+  const stop = u.stopped ? `, stopped by the free allowance${u.solo_until ? `, then given Solo free until ${dShort(u.solo_until)}` : ''}` : '';
   if (u.ai) return `${plural(u.ai, 'AI question')}${u.back ? '' : ', then quiet'}`;
-  if (lands.length && !searches) return `Opened ${lands.join(', ')}${used ? '' : ', nothing else'}`;
+  if (lands.length && !searches) return `Opened ${lands.join(', ')}${used ? '' : ', nothing else'}${stop}`;
   if (lands.length || searches) return [lands.length ? `Used ${lands.join(', ')}` : '', searches ? plural(searches, 'search', 'searches') : ''].filter(Boolean).join(', ');
+  // Only read pages (disease, company, target, drug): how many different drugs they saw, and whether the free allowance stopped them.
+  if (u.seen || readWords(db, u.id)) return `${readWords(db, u.id, 'Read') || 'Read pages'}: ${plural(u.seen, 'drug')} seen${stop}`;
   return 'Made an account, did nothing';
 }
-const dot = on => `<i class="sdot${on ? ' on' : ''}" title="${on ? 'Yes' : 'Not yet'}"></i>`;
 const shortDay = s => (day(s) === isoDay() ? 'Today' : `${WD[toDate(day(s)).getUTCDay()]} ${toDate(day(s)).getUTCDate()}`);   // Mon 16
 // Who each email goes to, short (Growth).
-const MAIL_TO = { hello: 'right after sign-up', welcome: 'once per account', news: 'to Free accounts', monday: 'to Solo accounts', upgrade: 'after paying for Solo' };
-const STEP_TIPS = ['Visits from real browsers. Someone who comes on two days counts twice.', 'New accounts, any way in: the website or an AI app.',
-  'Opened a landscape (or asked an AI app) and then did one more thing: a search, another landscape, a download or a question from their AI app.',
-  'Seen again on a later day than the day they joined.', 'Pressed Choose Solo and reached the Stripe page.', 'Paid for Solo. Solo given free by hand is not counted.'];
+const MAIL_TO = { hello: 'right after sign-up', welcome: 'once per account', news: 'to Free accounts', monday: 'to Solo accounts', upgrade: 'after paying for Solo',
+  checkin_used: 'a day after sign-up, if used', checkin_quiet: '3 days after sign-up, if not used', checkin_limit: 'after the free limit' };
+const STEP_TIPS = ['Visits by people not signed in, from real browsers. Someone who comes on two days counts twice. Members using the dashboard are not counted.', 'New accounts, any way in: the website or an AI app.',
+  `Opened a landscape or a drug, company, disease or target page (or asked an AI app) and then did one more thing: a search, another page or landscape, a download or another question. Accounts from before 23 Nov 2026, when pages were not kept: saw more than ${READ_DRUGS} different drugs.`,
+  `Seen again ${BACK_HOURS} hours or more after they joined, on the website or through their AI app.`, 'Pressed Choose Solo and reached the Stripe page.', 'Paid for Solo. Solo given free by hand is not counted.'];
+
+// Growth's parts (design approved 21 Nov 2026: design/admin-mock/growth3.html): cards with a header, tabs inside a card, rows with a bar
+// behind them (its share of the top row), logos for where people came from.
+// `help`: what the card means and what it leaves out, behind a small ⓘ by the title (a tooltip, web/ui.js), so the card itself stays calm.
+const card = (title, ic, inner, { right = '', cls = '', id = '', help = '' } = {}) => `<section class="box g3-card${cls ? ' ' + cls : ''}"${id ? ` id="${id}"` : ''}><div class="g3-head">${ic}<h2>${title}</h2>${help ? `<span class="g3-help" tabindex="0" role="img" aria-label="${esc(help)}" data-tip="${esc(help)}">${icon('info', 16)}</span>` : ''}${right}</div>${inner}</section>`;
+const tabs = (name, list) => `<div class="g3-tabs" role="tablist">${list.map(([k, label], i) => `<button type="button" role="tab" data-tabs="${name}" data-tab="${k}" aria-selected="${!i}">${label}</button>`).join('')}</div>`;
+const pane = (name, k, inner, first = false) => `<div class="g3-pane" data-pane="${name}:${k}"${first ? '' : ' hidden'}>${inner}</div>`;
+const outLink = (label, href) => `<a class="g3-out" href="${esc(href)}" target="_blank" rel="noopener" title="Open ${label}"><span>${label}</span> ${icon('external', 16)}</a>`;
+const glyph = name => `<span class="g3-glyph">${icon(name, 16)}</span>`;
+const zero = v => (v ? n(v) : '<span class="g3-z">0</span>');
+const foot = s => `<p class="g3-foot">${s}</p>`;
+const PH_TAG = '<span class="g3-ph" title="From PostHog">PostHog</span>';
+function rowBars(cols, list, { cls = '', total = null } = {}) {
+  const max = Math.max(1, ...list.map(r => r.bar ?? r.n[0] ?? 0));
+  return `<div class="g3-list${cls ? ' ' + cls : ''}"><div class="g3-lh">${cols.map(c => `<span>${c}</span>`).join('')}</div>${list.map(r => {
+    const inner = `<span class="g3-fill" style="width:${Math.round((100 * (+(r.bar ?? r.n[0]) || 0)) / max)}%"></span><span class="g3-lbl">${r.ico || ''}<span class="t"${r.tip ? ` title="${esc(r.tip)}"` : ''}>${r.label}${r.sub ? `<small>${r.sub}</small>` : ''}</span></span>${r.n.map(x => `<span class="g3-n">${typeof x === 'number' ? n(x) : x}</span>`).join('')}`;
+    return r.drill ? `<details class="g3-row"><summary>${inner}${icon('chevron', 16, 'g3-chev')}</summary>${r.drill}</details>` : `<div class="g3-row">${inner}</div>`;
+  }).join('')}${total ? `<div class="g3-row g3-tot"><span class="g3-lbl"><span class="t">${total.label}</span></span>${total.n.map(x => `<span class="g3-n">${typeof x === 'number' ? n(x) : x}</span>`).join('')}</div>` : ''}</div>`;
+}
+// Logos: the AI apps' own (web/icons), small drawn marks for the sites people come from most.
+const appSvg = k => { try { return readFileSync(new URL(`../web/icons/${k}.svg`, import.meta.url), 'utf8').replace(/<title>.*?<\/title>/, '').replace(/fill="#1C1A17"/g, 'fill="currentColor"').replace(/(width|height)="24"/g, '$1="16"').replace('<svg ', '<svg aria-hidden="true" '); } catch { return ''; } };
+const APPS = Object.fromEntries(['chatgpt', 'claude', 'copilot', 'cursor', 'gemini'].map(k => [k, appSvg(k)]));
+const chip = (bg, t, r = 4) => `<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="${r}" fill="${bg}"/><text x="8" y="12" text-anchor="middle" font-family="Inter,Arial,sans-serif" font-size="10.5" font-weight="700" fill="#fff">${t}</text></svg>`;
+const SITE_LOGO = {
+  Google: '<svg width="16" height="16" viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>',
+  LinkedIn: chip('#0A66C2', 'in', 3), 'Hacker News': chip('#FF6600', 'Y', 2), Bing: chip('#00809D', 'b', 3), DuckDuckGo: chip('#DE5833', 'D', 8),
+  X: chip('#111', 'X', 3), Reddit: chip('#FF4500', 'r', 8), Perplexity: chip('#1F7A80', 'P', 4), Facebook: chip('#1877F2', 'f', 8),
+};
+function sourceLogo(label) {
+  const app = Object.keys(APPS).find(k => String(label).toLowerCase().replace(/\s/g, '').startsWith(k));
+  if (app && APPS[app]) return APPS[app];
+  if (SITE_LOGO[label]) return SITE_LOGO[label];
+  if (label === DIRECT) return glyph('globe');
+  if (/^Link tagged/.test(label)) return glyph('arrowUpRight');
+  if (/^Not recorded/.test(label)) return glyph('info');
+  return `<span class="g3-letter" aria-hidden="true">${esc(String(label).replace(/^www\./, '').charAt(0).toUpperCase() || '?')}</span>`;
+}
+const flag = c => (/^[A-Z]{2}$/.test(c || '') ? String.fromCodePoint(...[...c].map(x => 0x1f1a5 + x.charCodeAt(0))) : '🌐');
+const mmss = s => `${Math.floor(s / 60)}m ${String(Math.round(s % 60)).padStart(2, '0')}s`;
+const phOff = ph => `<p class="g3-off">${icon('plug', 16)} ${ph.off ? 'PostHog is not connected: the server needs POSTHOG_PERSONAL_KEY and POSTHOG_PROJECT_ID (docs/ADMIN_DASHBOARD.md says how).'
+  : `PostHog did not answer: ${esc(ph.error)}. It asks again in a minute.`}</p>`;
+const phMissing = 'PostHog gave nothing for this part. It asks again in 10 minutes.';
+// The people and time charts and the website cards wait on PostHog: ph.off, ph.error, or its numbers (src/posthogstats.js).
+const phHas = (ph, k) => !ph.off && !ph.error && ph[k] != null;
+
+// The trend: four numbers you can press, one line chart, this period against the one before (dashed). Hover a day for both numbers.
+function trendCard(series, dayLabels) {
+  const W = 720, H = 200, T = 16, B = 8, len = dayLabels.now.length;
+  const svg = (s, i) => {
+    if (!s.now) return `<div class="g3-svg g3-empty-chart" data-series="${s.k}"${i ? ' hidden' : ''}>${s.empty}</div>`;
+    const max = Math.max(1, ...s.now, ...s.last) * 1.15, x = j => (len === 1 ? W / 2 : (j * W) / (len - 1)), y = v => T + (H - T - B) * (1 - v / max);
+    const line = arr => arr.map((v, j) => `${j ? 'L' : 'M'}${x(j).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+    const grid = [0.25, 0.5, 0.75, 1].map(f => `<line x1="0" x2="${W}" y1="${y((max / 1.15) * f).toFixed(1)}" y2="${y((max / 1.15) * f).toFixed(1)}" class="gl"/>`).join('');
+    return `<svg class="g3-svg" data-series="${s.k}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"${i ? ' hidden' : ''} role="img" aria-label="${s.label} per day, this period and the one before">
+${grid}<line x1="0" x2="${W}" y1="${H - B}" y2="${H - B}" class="base"/><path d="${line(s.now)} L${x(len - 1)},${H - B} L${x(0)},${H - B} Z" class="ar"/><path d="${line(s.last)}" class="ln last"/><path d="${line(s.now)}" class="ln now"/>
+${len <= 14 ? s.now.map((v, j) => `<circle cx="${x(j).toFixed(1)}" cy="${y(v).toFixed(1)}" r="3.5" class="pt"/>`).join('') : ''}</svg>`;
+  };
+  const data = Object.fromEntries(series.filter(s => s.now).map(s => [s.k, { label: s.label, now: s.now.map(s.fmt || n), last: s.last.map(s.fmt || n) }]));
+  const every = len > 14 ? 5 : 1, edge = `margin-left:-${(50 / Math.max(1, len - 1)).toFixed(2)}%;margin-right:-${(50 / Math.max(1, len - 1)).toFixed(2)}%`;   // a column centred on each point
+  return `<section class="box g3-trend">
+<div class="g3-kpis" role="tablist">${series.map((s, i) => `<button type="button" role="tab" class="g3-kpi" data-series="${s.k}" aria-selected="${!i}" title="${esc(s.tip)}">
+  <span class="k">${s.label}${s.ph ? ` ${PH_TAG}` : ''}</span><span class="v">${s.total}</span><span class="d${s.up ? ' up' : ''}">${s.was}</span></button>`).join('')}</div>
+<div class="g3-chartwrap"><div class="g3-chart">${series.map(svg).join('')}<div class="g3-hits" style="grid-template-columns:repeat(${len},1fr);${edge}">${dayLabels.now.map((d, j) => `<span data-i="${j}"></span>`).join('')}</div><div class="g3-tip" hidden></div></div>
+<div class="g3-x${len <= 7 ? ' wk' : ''}" style="grid-template-columns:repeat(${len},1fr);${edge}">${dayLabels.now.map((d, j) => `<span>${j % every === 0 || j === len - 1 ? esc(d) : ''}</span>`).join('')}</div>
+<div class="g3-legend"><span><i class="now"></i>${dayLabels.word === 'week' ? 'This week' : 'This month'}</span><span><i class="last"></i>The ${dayLabels.word} before</span></div></div>
+<script type="application/json" id="trend-data">${JSON.stringify(data).replace(/</g, '\\u003c')}</script><script type="application/json" id="trend-days">${JSON.stringify({ now: dayLabels.nowLong, last: dayLabels.lastLong }).replace(/</g, '\\u003c')}</script>
+</section>`;
+}
+
+// Google search (src/searchconsole.js): its own card. Google runs a day or two behind, so it shows the latest days Google has, with their dates.
+function googleSearch(db, days, word) {
+  const g = gscSummary(db, days), right = g ? outLink('Search Console', g.link) : '';
+  if (!g) return card('Google search', SITE_LOGO.Google, `<p class="g3-off">${icon('search', 16)} ${gscEnabled() ? 'No numbers from Search Console yet. They come once a day.' : 'Search Console is not connected (no GSC_KEY).'}</p>`, { cls: 'g3-gsc' });
+  const was = (a, b, f = n) => (a === b ? 'same' : `was ${f(b)}`);
+  const pos = x => (x ? x.toFixed(1) : '–'), rate = r => (r.impressions ? `${((100 * r.clicks) / r.impressions).toFixed(1)}%` : '–');
+  const mini = (k, v, d, up, tip) => `<div title="${tip}"><span class="k">${k}</span><span class="v">${v}</span><span class="d${up ? ' up' : ''}">${d}</span></div>`;
+  const list = rowsIn => rowBars(['', 'Clicks', 'Shown', 'Place'], rowsIn.map(r => ({ label: esc(r.key.replace(/^https?:\/\/[^/]+/, '') || '/'), tip: r.key, n: [r.clicks, n(r.impressions), pos(r.position)], bar: r.clicks })));
+  const none = what => `<p class="g3-none">No ${what} yet. Google hides rare ones.</p>`;
+  return card('Google search', SITE_LOGO.Google, `<div class="g3-mini">
+${mini('Clicks', n(g.now.clicks), was(g.now.clicks, g.before.clicks), g.now.clicks > g.before.clicks, 'People who clicked through to us from Google')}
+${mini('Shown', n(g.now.impressions), was(g.now.impressions, g.before.impressions), g.now.impressions > g.before.impressions, 'How often one of our pages was in someone\'s results')}
+${mini('Click rate', rate(g.now), was(rate(g.now), rate(g.before), x => x), false, 'Clicks out of times shown')}
+${mini('Usual place', pos(g.now.position), g.before.position ? was(pos(g.now.position), pos(g.before.position), x => x) : `none the ${word} before`, g.now.position && g.before.position && g.now.position < g.before.position, '1 is the top of the first page; 10 is the bottom of it')}</div>
+${tabs('gsc', [['words', 'Search words'], ['pages', 'Pages']])}${pane('gsc', 'words', g.words.length ? list(g.words) : none('search words'), true)}${pane('gsc', 'pages', g.pages.length ? list(g.pages) : none('pages'))}
+`, { right: `<span class="g3-rt">${esc(dShort(g.from))} to ${esc(dShort(g.to))}</span>${right}`, cls: 'g3-gsc',
+    help: `The latest ${days} days Google has: it runs a day or two behind, and the newest day can still grow. ${plural(g.shownPages, 'of our pages was', 'of our pages were')} shown in Google in that time. Place: 1 is the top of the first page.` });
+}
 
 async function growth(db, { token, query }) {
   const days = +query.days === 30 ? 30 : 7, word = days === 7 ? 'week' : 'month';
-  const t = isoDay(), from = addDays(t, -(days - 1));
-  const people = cohort(db, `-${days} days`, '+1 day'), before = cohort(db, `-${2 * days} days`, `-${days} days`);
+  const t = isoDay(), from = addDays(t, -(days - 1)), pfrom = addDays(from, -days);
+  const people = cohort(db, from, t), before = cohort(db, pfrom, addDays(from, -1));
   const count = list => [0, 1, 2, 3].map(i => list.filter(u => stepsOf(u)[i]).length);
-  const vals = [visitCount(db, `-${days - 1} days`, '+1 day'), people.length, ...count(people)];
-  const prev = [visitCount(db, `-${2 * days - 1} days`, `-${days - 1} days`), before.length, ...count(before)];
+  const vals = [visitCount(db, from, t), people.length, ...count(people)];
+  const prev = [visitCount(db, pfrom, addDays(from, -1)), before.length, ...count(before)];
   const drops = vals.map((v, i) => (i ? Math.max(0, vals[i - 1] - v) : -1));
   const worst = drops.indexOf(Math.max(...drops));
+  const skip = db.prepare('SELECT id, email, test FROM user').all().filter(u => !notAdmin(u)).map(u => u.id);
+  const ph = await posthogGrowth(days, skip);
+  const links = phReadEnabled() ? phLinks() : null;
+
+  // The top: one big number, then the six steps drawn as a funnel. Each bar stands in front of a pale bar the size of the step before,
+  // so the gap is who left there; the biggest gap is hatched and says how many. Pressing a step shows only the new people who reached it.
   const names = ['Visited', 'Signed up', 'Used it', 'Came back', 'Checkout', 'Paid'];
-  const strip = `<section class="box path" aria-label="This ${word}, step by step">${names.map((k, i) => `<div class="ps${i === worst && drops[i] > 0 ? ' worst' : ''}${i ? ' pick' : ''}"${i ? ` data-step="${i}" role="button" tabindex="0" aria-pressed="false"` : ''}>
-  <div class="k" title="${STEP_TIPS[i]}">${k}</div><div class="v">${n(vals[i])}</div><div class="s">${prev[i] === vals[i] ? `same as last ${word}` : `${n(prev[i])} last ${word}`}</div>
-  <div class="went">${!i ? 'where it starts' : i === worst && drops[i] > 0 ? `<b>${n(drops[i])} of ${n(vals[i - 1])} left</b>` : `${n(Math.min(vals[i], vals[i - 1]))} of ${n(vals[i - 1])} went on`}</div></div>`).join('')}</section>`;
-  const left = people.filter(u => { const s = stepsOf(u); return s[2] && !s[3]; });
-  const web = people.filter(u => !aiApp(u)).length;
-  const reading = `<div class="reading">${icon('info')}<p><b>${plural(vals[0], 'visit')} brought ${plural(vals[1], 'new account')}${prev[1] !== vals[1] ? `, ${vals[1] > prev[1] ? 'up' : 'down'} from ${n(prev[1])} the ${word} before` : `, as many as the ${word} before`}.</b>
-${vals[0] ? `${n(Math.max(0, vals[0] - web))} of ${n(vals[0])} visits ended without an account.` : ''} ${vals[1] ? `${n(vals[2])} of the ${n(vals[1])} really used it.` : ''}
-${left.length ? `<a href="#new">${n(left.length)} opened checkout and did not pay</a>: ${left.length === 1 ? 'they are' : 'they are'} on Today to write to.` : ''}</p></div>`;
+  const top = Math.max(1, ...vals), hp = v => (v ? Math.max(2, Math.round((100 * v) / top)) : 0);   // bar height, % of the tallest
+  const web = people.filter(u => !aiApp(u)).length;   // AI-app joiners never visit, so they are not part of "% of visits"
+  const rate = i => (!i ? 'where it starts' : i === 1 ? (vals[0] ? `${Math.round((100 * web) / vals[0])}% of visits` : 'no visits') : `${n(vals[i])} of ${plural(vals[1], 'account')}`);
+  // Left at checkout: anyone on Free who pressed Choose Solo in these days and has not paid since, new this period or not (as on Today).
+  const left = db.prepare(`${PERSON_SQL} WHERE (u.plan='free' OR u.solo_until IS NOT NULL) AND EXISTS (SELECT 1 FROM usage x WHERE x.user_id=u.id AND x.kind='checkout' AND date(x.at) >= ?)
+      AND NOT EXISTS (SELECT 1 FROM payment p WHERE (p.user_id=u.id OR lower(p.email)=lower(u.email)) AND p.created_at >= (SELECT max(at) FROM usage x WHERE x.user_id=u.id AND x.kind='checkout'))`).all(from).filter(notAdmin);
+  // Stopped by the free drug allowance in these days (Today's "Near the allowance" has them too).
+  const full = db.prepare(`${PERSON_SQL} WHERE u.plan='free' AND u.solo_until IS NULL AND EXISTS (SELECT 1 FROM usage x WHERE x.user_id=u.id AND x.kind='drugs_stopped' AND date(x.at) >= ?)`).all(from).filter(u => notAdmin(u) && !left.some(l => l.id === u.id));
+  const hero = `<section class="box g4-hero">
+<div class="g4-big"><span class="k">New accounts this ${word}</span><span class="v">${n(vals[1])}</span><span class="d${vals[1] > prev[1] ? ' up' : ''}">${vals[1] === prev[1] ? `as many as the ${word} before` : `${vals[1] > prev[1] ? '' : 'down '}from ${n(prev[1])} the ${word} before`}</span>
+<p>${vals[0] ? `<b>${n(Math.max(0, vals[0] - web))}&nbsp;of&nbsp;${n(vals[0])}</b> visits ended without an account.` : 'No visits yet.'} ${vals[1] ? `${n(vals[2])} of the ${n(vals[1])} really used it.` : ''}
+${left.length ? `<a href="#act">${n(left.length)} opened checkout and did not pay</a>.` : ''} ${full.length ? `<a href="#act">${n(full.length)} reached the free drug allowance</a>.` : ''}</p></div>
+<div class="g4-fun" role="group" aria-label="This ${word}, step by step">${names.map((k, i) => { const hot = i === worst && drops[i] > 0;
+  return `<div class="g4-col${hot ? ' worst' : ''}${i ? ' pick' : ''}"${i ? ` data-step="${i}" role="button" tabindex="0" aria-pressed="false"` : ''} title="${STEP_TIPS[i]}">
+  <span class="g4-v">${n(vals[i])}</span><span class="g4-was">${prev[i] === vals[i] ? 'same' : `was ${n(prev[i])}`}</span>
+  <span class="g4-bars"><i class="ghost" style="height:${hp(i ? vals[i - 1] : vals[i])}%"></i><i class="solid" style="height:${hp(vals[i])}%"></i>${hot ? `<em style="bottom:calc(${hp(vals[i])}% + 6px)">${n(drops[i])} left</em>` : ''}</span>
+  <span class="g4-k">${k}</span><span class="g4-r">${rate(i)}</span></div>`; }).join('')}</div>
+</section>`;
 
-  // New people, one line each
-  const SHOW = 50;
-  const ppl = `<div class="tw"><table class="ppl"><tr><th>Who</th><th>How they found us</th><th>Joined</th><th>Used it</th><th>Came back</th><th>Checkout</th><th>Paid</th><th>Where they are</th><th>Last seen</th></tr>${people.slice(0, SHOW).map(u => {
-    const s = stepsOf(u), hot = s[2] && !s[3], words = esc(whereNow(db, u));
-    return `<tr${hot ? ' class="hot"' : ''} data-s="${s.join('')}"><td><a class="who" href="${link(token, '/people/' + u.id)}">${esc(u.email)}</a></td><td>${esc(sourceOf(u))}${firstPage(db, u) ? `<br><small>${esc(firstPage(db, u))}</small>` : ''}</td>
-<td class="nw">${esc(shortDay(u.created_at))}</td>${s.map(x => `<td>${dot(x)}</td>`).join('')}<td>${hot ? `<b>${words}</b>` : words}</td><td class="muted nw">${u.last_seen ? esc(agoM(u.last_seen)) : 'never'}</td></tr>`;
-  }).join('')}</table></div>`;
-  const newBox = box(`New people this ${word}`, 'user', people.length ? `<p class="boxnote filter" hidden>Showing the people who reached <b data-fname></b>. <a href="#" data-fclear>Show all ${n(Math.min(people.length, SHOW))}</a></p>${ppl}<p class="nothing none" hidden>Nobody yet.</p>
-<p class="boxnote under dots">Each dot is a step from the strip above: ${dot(1)} done, ${dot(0)} not yet. A bold line is someone worth writing to today.${people.length > SHOW ? ` The ${n(SHOW)} newest of ${n(people.length)}.` : ''}</p>` : nothing(`Nobody signed up this ${word}.`), { count: people.length, id: 'new', more: `<a class="more" href="${link(token, '/people')}">Everyone</a>` });
+  // Act on this: who left at checkout this period, who was stopped by the free allowance, and who had used it and has gone quiet (not seen for 14 to 90 days). Write to them.
+  const checkoutAt = db.prepare("SELECT max(at) FROM usage WHERE user_id=? AND kind='checkout'").pluck();
+  const quiet = db.prepare(`${PERSON_SQL} WHERE u.last_seen < datetime('now','-14 days') AND u.last_seen >= datetime('now','-90 days') ORDER BY u.last_seen DESC LIMIT 30`).all().filter(u => notAdmin(u) && stepsOf(u)[0]);
+  const actRow = (u, why, when, tip, what) => `<li><span class="g3-av" aria-hidden="true">${esc(String(u.email)[0].toUpperCase())}</span>
+  <span class="g3-pw"><a class="who" href="${link(token, '/people/' + u.id)}">${esc(u.email)}</a><span class="g3-pm">${sourceLogo(sourceOf(u))}${esc(what)}</span></span>
+  <span class="g4-pill${why === 'Gone quiet' ? ' quiet' : ''}" title="${tip}">${why}<small>${esc(when)}</small></span>
+  <a class="btn sm" href="mailto:${esc(u.email)}?subject=${encodeURIComponent(BRAND)}">${icon('chat', 16)}Write</a></li>`;
+  const acts = [...left.map(u => actRow(u, 'Left at checkout', shortDay(checkoutAt.get(u.id)).replace('Today', 'today'), 'Pressed Choose Solo and did not pay. Also on Today.', personLine(db, u))),
+    ...full.map(u => actRow(u, 'Hit the free allowance', shortDay(u.stopped).replace('Today', 'today'), `Saw the ${n(DRUGS.free.month)} free drugs of a month and was stopped. Also on Today.`, personLine(db, u))),
+    ...quiet.filter(u => !left.some(l => l.id === u.id) && !full.some(l => l.id === u.id)).map(u => actRow(u, 'Gone quiet', `${Math.floor(hoursSince(u.last_seen) / 24)} days`, 'Had used it, then not seen for 14 days or more', `${personLine(db, u)} Last seen ${dShort(u.last_seen)}.`))];
+  const act = card(`Act on this <span class="count">${n(acts.length)}</span>`, icon('check'), acts.length ? `<ul class="g4-act">${acts.join('')}</ul>` : `<p class="g3-none pad">Nobody to write to: nobody left at checkout or reached the free allowance this ${word}, and nobody has gone quiet.</p>`, { cls: 'g3-act', id: 'act' });
 
-  // Visits each day, last 14 days, with new accounts
-  const dv = Object.fromEntries(db.prepare("SELECT day, count(DISTINCT visitor) AS c FROM page_view WHERE day >= date('now','-13 days') GROUP BY day").all().map(r => [r.day, r.c]));
-  const da = cohort(db, '-14 days', '+1 day').reduce((a, u) => ((a[day(u.created_at)] = (a[day(u.created_at)] || 0) + 1), a), {});
-  const span = Array.from({ length: 14 }, (_, i) => addDays(t, i - 13));
-  const dmax = Math.max(1, ...span.map(d => dv[d] || 0)), sum = list => list.reduce((a, d) => a + (dv[d] || 0), 0);
-  const chart = `<div class="dayswrap"><div class="days14" role="img" aria-label="Visits and new accounts per day, last 14 days">
-<span class="wk last">The week before · ${plural(sum(span.slice(0, 7)), 'visit')}</span><span class="wk">This week · ${plural(sum(span.slice(7)), 'visit')}</span>
-${span.map((d, i) => { const v = dv[d] || 0, a = da[d] || 0; return `<div class="dc${i >= 7 ? ' this' : ''}${i === 7 ? ' first' : ''}" title="${esc(dDay(d))}: ${plural(v, 'visit')}, ${plural(a, 'new account')}">
-<span class="dbar"><span class="dv">${n(v)}</span><i style="height:${v ? Math.max(4, Math.round((100 * v) / dmax)) : 0}%"></i></span><span class="da">${a ? `<i class="acc">${n(a)}</i>` : ''}</span><span class="dlab">${d === t ? 'Today' : toDate(d).getUTCDate()}</span></div>`; }).join('')}
-</div></div><div class="legend"><span><i class="lg"></i>Visits</span><span><i class="acc">1</i>New accounts that day</span></div>`;
+  // The trend: visits and sign-ups (ours), people and time on site (PostHog), this period against the one before
+  const span = Array.from({ length: days }, (_, i) => addDays(from, i)), spanBefore = Array.from({ length: days }, (_, i) => addDays(pfrom, i));
+  const dv = Object.fromEntries(db.prepare("SELECT day, count(DISTINCT visitor) AS c FROM page_view WHERE day >= ? AND signed_in=0 GROUP BY day").all(pfrom).map(r => [r.day, r.c]));
+  const da = [...people, ...before].reduce((a, u) => ((a[day(u.created_at)] = (a[day(u.created_at)] || 0) + 1), a), {});
+  const label = d => (d === t ? 'Today' : days === 7 ? `${WD[toDate(d).getUTCDay()]} ${toDate(d).getUTCDate()}` : `${toDate(d).getUTCDate()}`);
+  const pick = (map, list) => list.map(d => map[d] || 0);
+  const wasWord = (a, b, f = n) => (a === b ? `same as the ${word} before` : `was ${f(b)}`);
+  const phPart = (k, lbl, total, was, up, tip, fmt, now, last) => (phHas(ph, k)
+    ? { k, label: lbl, ph: true, total, was, up, tip, fmt, now, last }
+    : { k, label: lbl, ph: true, total: '–', was: ph.off ? 'not connected' : ph.error ? 'no answer' : 'nothing yet', tip, empty: phHas(ph, k) ? '' : (ph.off || ph.error ? phOff(ph) : `<p class="g3-off">${phMissing}</p>`) });
+  const trend = trendCard([
+    { k: 'visits', label: 'Visits', total: n(vals[0]), was: wasWord(vals[0], prev[0]), up: vals[0] > prev[0], tip: STEP_TIPS[0], now: pick(dv, span), last: pick(dv, spanBefore) },
+    { k: 'signups', label: 'Sign-ups', total: n(vals[1]), was: wasWord(vals[1], prev[1]), up: vals[1] > prev[1], tip: STEP_TIPS[1], now: pick(da, span), last: pick(da, spanBefore) },
+    phPart('people', 'People', n(ph.people?.total ?? 0), wasWord(ph.people?.total, ph.people?.before), ph.people?.total > ph.people?.before,
+      'Different people PostHog saw on the website (in Europe, before a yes to cookies, someone who comes on two days counts twice)', n, ph.people?.now, ph.people?.last),
+    phPart('time', 'Time on site', mmss(ph.time?.total || 0), wasWord(ph.time?.total, ph.time?.before, mmss), ph.time?.total > ph.time?.before,
+      'How long a visit lasts, from its first page to its last, on average', mmss, ph.time?.now, ph.time?.last),
+  ], { word, now: span.map(label), nowLong: span.map(d => (d === t ? 'Today' : dDay(d))), lastLong: spanBefore.map(dDay) });
+
+  // New people: one line each with a five-step track
+  const SHOW = 50, TRACK = ['Signed up', 'Used it', 'Came back', 'Checkout', 'Paid'];
+  const trackOf = s => { const on = [1, ...s]; return `<span class="g3-track" title="${TRACK.map((x, i) => `${x}: ${on[i] ? 'yes' : 'not yet'}`).join(' · ')}">${on.map(x => `<i${x ? ' class="on"' : ''}></i>`).join('')}</span>`; };
+  const newBox = card(`New people this ${word} <span class="count">${n(people.length)}</span>`, icon('user'), people.length ? `<p class="g3-filter" hidden>Only the people who reached <b data-fname></b>. <a href="#" data-fclear>Show all ${n(Math.min(people.length, SHOW))}</a></p>
+<div class="g3-plhead"><span>Who</span><span>Steps</span><span>Where they are</span></div>
+<ul class="g3-people">${people.slice(0, SHOW).map(u => { const s = stepsOf(u), hot = left.some(l => l.id === u.id) || full.some(l => l.id === u.id), words = esc(whereNow(db, u)), first = firstPage(db, u);
+  return `<li class="${hot ? 'hot' : ''}" data-s="${s.join('')}"><span class="g3-av" aria-hidden="true">${esc(String(u.email)[0].toUpperCase())}</span>
+  <span class="g3-pw"><a class="who" href="${link(token, '/people/' + u.id)}">${esc(u.email)}</a><span class="g3-pm">${sourceLogo(sourceOf(u))}${esc(sourceOf(u))}${first ? ` · ${esc(first)}` : ''} · joined ${esc(shortDay(u.created_at).replace('Today', 'today'))}</span></span>
+  ${trackOf(s)}<span class="g3-ps">${hot ? `<b>${words}</b>` : words}<small>seen ${u.last_seen ? esc(agoM(u.last_seen)) : 'never'}</small></span></li>`; }).join('')}</ul>
+<p class="g3-empty" hidden>Nobody yet.</p>${people.length > SHOW ? foot(`The ${n(SHOW)} newest of ${n(people.length)}.`) : ''}`
+    : `<p class="g3-none pad">Nobody signed up this ${word}.</p>`, { right: `<a class="g3-out" href="${link(token, '/people')}">Everyone</a>`, id: 'new', help: 'The track is the steps at the top, from Signed up to Paid. A shaded line is someone worth writing to today.' });
 
   // Where they came from: visits by the link tag they came with, else the site that sent them (the first outside site of each visit),
-  // and the new accounts by theirs
+  // and the new accounts by theirs. Websites first, each on its own row; then the AI apps, whose people join without visiting.
   const visitSrc = db.prepare(`SELECT coalesce((SELECT 'via:' || via FROM page_view p2 WHERE p2.day=v.day AND p2.visitor=v.visitor AND p2.via != '' ORDER BY p2.id LIMIT 1),
       (SELECT ref FROM page_view p2 WHERE p2.day=v.day AND p2.visitor=v.visitor AND p2.ref != '' AND p2.ref NOT LIKE 'accounts.google.%' ORDER BY p2.id LIMIT 1), '') AS ref, count(*) AS c
-    FROM (SELECT DISTINCT day, visitor FROM page_view WHERE day >= ?) v GROUP BY 1`).all(from);
+    FROM (SELECT DISTINCT day, visitor FROM page_view WHERE day >= ? AND signed_in=0) v GROUP BY 1`).all(from);
   const src = {};
   const row = k => (src[k] ||= { k, visits: 0, hosts: {}, people: [] });
-  for (const r of visitSrc) { const k = r.ref ? sourceName(r.ref) : 'Typed the address or a bookmark'; row(k).visits += r.c; if (r.ref && !/^via:/.test(r.ref)) row(k).hosts[r.ref] = (row(k).hosts[r.ref] || 0) + r.c; }
+  for (const r of visitSrc) { const k = r.ref ? sourceName(r.ref) : DIRECT; row(k).visits += r.c; if (r.ref && !/^via:/.test(r.ref)) row(k).hosts[r.ref] = (row(k).hosts[r.ref] || 0) + r.c; }
   for (const u of people) row(sourceOf(u)).people.push(u);
-  const srcRows = Object.values(src).sort((a, b) => b.people.length - a.people.length || b.visits - a.visits);
-  let keep = srcRows.filter((r, i) => r.people.length || i < 5 || /^(Typed|Link tagged)/.test(r.k)), rest = srcRows.filter(r => !keep.includes(r));
-  if (rest.length === 1) { keep = srcRows; rest = []; }   // one other site is shown as itself
-  const restVisits = rest.reduce((a, r) => a + r.visits, 0);
   const isAi = r => / \(AI app\)$/.test(r.k);
-  const drill = list => `<ul class="drl">${list.map(u => `<li><a class="who" href="${link(token, '/people/' + u.id)}">${esc(u.email)}</a><span class="dp">${esc(firstPage(db, u) || '')}</span><span class="dw">${esc(whereNow(db, u))} · last seen ${u.last_seen ? esc(agoM(u.last_seen)) : 'never'}</span></li>`).join('')}</ul>`;
-  const srcLine = (label, r, visits, detail) => `<tr class="drow"><td>${label}${icon('chevron', 16, 'bchev')}</td><td class="n" data-l="Visits">${visits}</td><td class="n" data-l="Made an account">${n(r.people.length)}</td><td class="n" data-l="Used it">${n(r.people.filter(u => stepsOf(u)[0]).length)}</td><td class="n" data-l="Paying">${n(r.people.filter(u => stepsOf(u)[3]).length)}</td></tr><tr class="dtl" hidden><td colspan="5">${detail}</td></tr>`;
-  const sourceTable = `<div class="tw"><table><tr><th>Source</th><th class="n">Visits</th><th class="n">Made an account</th><th class="n">Used it</th><th class="n">Paying</th></tr>${keep.map(r => srcLine(esc(r.k), r,
-    isAi(r) ? '<span class="muted" title="People who join inside an AI app never visit the website first">does not apply</span>' : n(r.visits),
-    r.people.length ? drill(r.people) : `<p class="drnone">Nobody signed up from here${Object.keys(r.hosts).length > 1 ? `. Visits: ${esc(Object.entries(r.hosts).sort((a, b) => b[1] - a[1]).map(([h, c]) => `${h} ${c}`).join(', '))}` : ''}.</p>`)).join('')}
-${rest.length ? srcLine(`${plural(rest.length, 'other site')} <span class="muted">(${esc(rest.slice(0, 4).map(r => r.k).join(', '))}${rest.length > 4 ? ', …' : ''})</span>`, { people: [] }, n(restVisits),
-    `<p class="drnone">Nobody signed up from these. Visits: ${esc(rest.map(r => `${r.k} ${r.visits}`).join(', '))}.</p>`) : ''}
-<tr class="tot"><td>All</td><td class="n" data-l="Visits">${n(vals[0])}</td><td class="n" data-l="Made an account">${n(vals[1])}</td><td class="n" data-l="Used it">${n(vals[2])}</td><td class="n" data-l="Paying">${n(vals[5])}</td></tr></table></div>`;
+  const srcRows = Object.values(src).sort((a, b) => b.people.length - a.people.length || b.visits - a.visits);
+  const drill = r => {
+    const used = r.people.filter(u => stepsOf(u)[0]).length, paying = r.people.filter(u => stepsOf(u)[3]).length, hosts = Object.entries(r.hosts).sort((a, b) => b[1] - a[1]);
+    const hostLine = hosts.length > 1 ? `<p class="g3-none">Visits: ${esc(hosts.map(([h, c]) => `${h} ${c}`).join(', '))}.</p>` : '';
+    if (!r.people.length) return `<p class="g3-none">Nobody signed up from ${esc(isAi(r) ? r.k.replace(/ \(AI app\)$/, '') : (r.k === DIRECT ? 'a direct visit' : r.k))} this ${word}.</p>${hostLine}`;
+    return `<p class="g3-none"><b>${n(used)} used it, ${n(paying)} paying.</b></p><ul class="g3-drl">${r.people.map(u => `<li><a class="who" href="${link(token, '/people/' + u.id)}">${esc(u.email)}</a><span>${esc([firstPage(db, u), whereNow(db, u)].filter(Boolean).join(' · '))} · last seen ${u.last_seen ? esc(agoM(u.last_seen)) : 'never'}</span></li>`).join('')}</ul>${hostLine}`;
+  };
+  const sites = srcRows.filter(r => !isAi(r)), apps = srcRows.filter(isAi);
+  const sources = card('Where they came from', icon('arrowUpRight'), `${sites.length ? rowBars(['Website', 'Visits', 'Accounts'], sites.map(r => ({ label: esc(r.k), ico: sourceLogo(r.k), n: [r.visits, zero(r.people.length)], drill: drill(r) })), apps.length ? {} : { total: { label: `All <small>${n(vals[2])} used it, ${n(vals[5])} paying</small>`, n: [vals[0], vals[1]] } }) : `<p class="g3-none pad">No visits this ${word}.</p>`}
+${apps.length ? `<div class="g3-sep">AI apps <small>joined inside the app, without visiting</small></div>${rowBars(['App', '', 'Accounts'], apps.map(r => ({ label: esc(r.k.replace(/ \(AI app\)$/, '')), ico: sourceLogo(r.k), n: ['', zero(r.people.length)], bar: r.people.length, drill: drill(r) })), { total: { label: `All <small>${n(vals[2])} used it, ${n(vals[5])} paying</small>`, n: [vals[0], vals[1]] } })}` : ''}`,
+    { help: 'Press a row to see who came from there. Left out: accounts.google.com and our own pages (people signing in, not finding us). Add ?via= and a name to a link you post (openlandscape.app/?via=li-dm) and it gets its own row: use one name per place you post.' });
 
-  // Where they landed: the first page of each visit, by kind
-  const firsts = db.prepare('SELECT (SELECT path FROM page_view p2 WHERE p2.day=v.day AND p2.visitor=v.visitor ORDER BY p2.id LIMIT 1) AS path FROM (SELECT DISTINCT day, visitor FROM page_view WHERE day >= ?) v').pluck().all(from);
+  // Pages: the first page of each visit, by kind (ours), and the most viewed pages (PostHog)
+  const firsts = db.prepare('SELECT (SELECT path FROM page_view p2 WHERE p2.day=v.day AND p2.visitor=v.visitor ORDER BY p2.id LIMIT 1) AS path FROM (SELECT DISTINCT day, visitor FROM page_view WHERE day >= ? AND signed_in=0) v').pluck().all(from);
   const land = {};
   for (const p of firsts) { const k = kindOf(p)[1], r = (land[k] ||= { visits: 0, accounts: 0, pages: {} }); r.visits++; if (!['Home page', 'Pricing'].includes(k)) r.pages[p] = (r.pages[p] || 0) + 1; }
-  for (const u of people.filter(u => u.first_page && !aiApp(u))) (land[kindOf(u.first_page)[1]] ||= { visits: 0, accounts: 0, pages: {} }).accounts++;
+  for (const u of people.filter(u => u.first_page && refOf(u) && !aiApp(u))) (land[kindOf(u.first_page)[1]] ||= { visits: 0, accounts: 0, pages: {} }).accounts++;
   const landRows = Object.entries(land).sort((a, b) => b[1].visits - a[1].visits);
-  const landTable = table(['The first page they saw', 'Visits', 'Made an account', 'Which ones'], landRows.map(([k, r]) => { const top = Object.entries(r.pages).sort((a, b) => b[1] - a[1]);
-    return [esc(k), r.visits, r.accounts, top.length ? `<span class="muted">${top.length > 3 ? `${n(top.length)} different. ` : ''}${esc(top.slice(0, 3).map(([p, c]) => `${pageName(db, p)} ${c}`).join(', '))}</span>` : '']; }), `No visits this ${word}.`);
+  const KIND_ICON = { 'Home page': 'home', 'Disease pages': 'pill', 'Landscape pages': 'landscape', 'Company pages': 'table', 'Drug pages': 'pill', 'Target pages': 'search', Pricing: 'card' };
   const topLand = landRows[0];
-  const landNote = topLand ? `${esc(topLand[0])} ${/s$/.test(topLand[0]) ? 'bring' : 'brings'} the most visits${topLand[1].visits ? `, and ${topLand[1].accounts ? `${n(topLand[1].accounts)} in ${n(topLand[1].visits)}` : 'none of them'} made an account` : ''}.` : '';
+  const landNote = topLand ? `${esc(topLand[0])} ${/s$/.test(topLand[0]) ? 'bring' : 'brings'} the most visits${topLand[1].visits ? `, and ${topLand[1].accounts ? `${n(topLand[1].accounts)} in ${n(topLand[1].visits)}` : 'none of them'} made an account` : ''}.` : `No visits this ${word}.`;
+  const landList = landRows.length ? rowBars(['First page of a visit', 'Visits', 'Accounts'], landRows.map(([k, r]) => { const tops = Object.entries(r.pages).sort((a, b) => b[1] - a[1]);
+    return { label: esc(k), ico: glyph(KIND_ICON[k] || 'search'), sub: tops.length ? esc(`${tops.slice(0, 3).map(([p, c]) => `${pageName(db, p)} ${c}`).join(', ')}${tops.length > 3 ? `, ${n(tops.length - 3)} more` : ''}`) : '', n: [r.visits, zero(r.accounts)] }; })) : '';
+  const viewed = phHas(ph, 'viewed') ? (ph.viewed.length ? rowBars(['Page', 'Views', 'Time'], ph.viewed.map(v => ({ label: `<code>${esc(v.path)}</code>${v.dash ? ' <small>dashboard</small>' : ''}`, n: [v.c, v.secs == null ? '–' : mmss(v.secs)] }))) : `<p class="g3-none pad">No page views in PostHog this ${word}.</p>`)
+    : (ph.off || ph.error ? phOff(ph) : `<p class="g3-off">${phMissing}</p>`);
+  const pages = card('Pages', icon('landscape'), `${tabs('pages', [['land', 'First page'], ['viewed', `Most viewed ${PH_TAG}`]])}
+${pane('pages', 'land', landList, true)}${pane('pages', 'viewed', viewed)}`, { help: `First page: the first page of each visit, by kind. ${landNote} Most viewed (PostHog): time is how long people stayed on the page, on average; signed-in pages show only their kind (/drugs/:id), and pages in the dashboard say so (its "/" is the app's first screen, not the Home page).` });
 
-  // Where visitors are, and phone or computer
-  const cv = db.prepare("SELECT coalesce(nullif(country,''),'') AS c, count(DISTINCT day || visitor) AS v FROM page_view WHERE day >= ? GROUP BY 1 ORDER BY v DESC").all(from);
+  // On the website (PostHog): how many people reached each step this period, then live now, one-page visits, angry clicks, recordings
+  let site;
+  if (ph.off || ph.error) site = phOff(ph);
+  else {
+    const P = ph.path, STEPS = ['Came to the website', 'Opened a data page', 'Saw Pricing', 'Pressed Choose Solo', 'Paid'];
+    const STOPPED = ['', 'left without opening a data page', 'never looked at Pricing', 'saw Pricing and did not press Choose Solo', 'pressed Choose Solo and did not pay'];
+    const pdrops = P ? P.map((v, i) => (i ? Math.max(0, P[i - 1] - v) : -1)) : [], pworst = P ? pdrops.indexOf(Math.max(...pdrops)) : -1;
+    const fun = P ? `<ol class="g3-funnel">${STEPS.map((l, i) => { const hot = i === pworst && pdrops[i] > 0;
+      return `<li${hot ? ' class="worst"' : ''}><span class="g3-fl">${l}</span><span class="g3-fb"><i style="width:${P[0] ? Math.max(P[i] ? 2 : 0, Math.round((100 * P[i]) / P[0])) : 0}%"></i></span><span class="g3-fn">${n(P[i])}</span>${i ? `<span class="g3-fd">${pdrops[i] ? (hot ? `<b>${n(pdrops[i])} of ${n(P[i - 1])} ${STOPPED[i]}</b>` : `${n(pdrops[i])} left`) : ''}</span>` : ''}</li>`; }).join('')}</ol>` : `<p class="g3-off">${phMissing}</p>`;
+    const angry = ph.angry || [], angryAll = angry.reduce((a, r) => a + r.c, 0);
+    // Who is live, by name: signed-in accounts our own server saw in the last 15 minutes (last_seen is written at most every 10).
+    // Not from PostHog: in Europe it knows a signed-in person by account only after a yes to cookies.
+    const liveWho = db.prepare("SELECT id, email, test FROM user WHERE last_seen >= datetime('now','-15 minutes') ORDER BY last_seen DESC LIMIT 10").all().filter(notAdmin)
+      .map(u => `<a href="${link(token, '/people/' + u.id)}">${esc(u.email)}</a>`).join(', ');
+    const fact = (k, v, tip = '') => `<div${tip ? ` title="${tip}"` : ''}><span class="k">${k}</span><span class="v">${v}</span></div>`;
+    site = `${fun}<div class="g3-facts">
+${fact('Live now', ph.live == null ? '–' : `<i class="g3-live"></i>${plural(ph.live, 'person', 'people')}${liveWho ? ` <small>Signed in: ${liveWho}</small>` : ''}`, 'People: seen by PostHog on a page in the last 5 minutes. Signed in: accounts active in the last 15 minutes (not you or test accounts); anyone else is a signed-out visitor')}
+${fact('Left after one page', ph.onePage?.of ? `${Math.round((100 * ph.onePage.one) / ph.onePage.of)}% <small>${n(ph.onePage.one)} of ${plural(ph.onePage.of, 'visit')}</small>` : '–')}
+${fact('Angry clicks', ph.angry ? `${n(angryAll)}${angry[0] ? ` <small>most on <code>${esc(angry[0].path)}</code></small>` : ''}` : '–', 'Several quick clicks on the same spot: something did not do what they expected')}
+${fact('Recordings', ph.recordings == null ? '–' : `${n(ph.recordings)} <a href="${esc(links.replay)}" target="_blank" rel="noopener">Watch them in PostHog</a>`, 'Outside Europe, and in Europe after a yes to cookies')}</div>
+`;
+  }
+  const siteCard = card('On the website', icon('eye'), site, { right: links ? outLink('PostHog', links.web) : '', cls: 'g3-site',
+    help: 'From PostHog. How many people reached each step, not one person\'s path. A data page: a landscape, drug, company, disease or target page, or a search in the dashboard. In Europe, before a yes to cookies, a visitor is not linked to their account, so the last two steps can count fewer. Angry clicks: several quick clicks on one spot.' });
+
+  // Where they click (PostHog): the most clicked things on Pricing and Home. The heatmap itself is only in PostHog (no API reads it).
+  const clickList = list => (list.length ? `<ol class="g4-clicks">${list.map(c => `<li><span>${c.text ? esc(c.text) : '<span class="g3-z">No words (an icon, or a signed-in click)</span>'}</span><b>${n(c.c)}</b></li>`).join('')}</ol>` : `<p class="g3-none">No clicks recorded here this ${word}.</p>`);
+  const heat = card('Where they click', icon('eye'), phHas(ph, 'clicks') ? `${tabs('heat', [['pricing', 'Pricing'], ['home', 'Home page']])}
+${pane('heat', 'pricing', `<div class="g4-heat"><h3 class="g3-h">Most clicked</h3>${clickList(ph.clicks['/pricing'])}</div>`, true)}${pane('heat', 'home', `<div class="g4-heat"><h3 class="g3-h">Most clicked</h3>${clickList(ph.clicks['/'])}</div>`)}
+` : ph.off || ph.error ? phOff(ph) : `<p class="g3-off">${phMissing}</p>`, { right: links ? outLink('Heatmaps', links.heatmaps) : '', cls: 'g4-heatcard', help: `This ${word}, from PostHog. Home page: the website's, not the dashboard's first screen. The heatmap, with the spots over the real page, is in PostHog: Heatmaps, top right.` });
+
+  // Countries: visits, and sign-ups placed by the address they signed up from
+  const cv = db.prepare("SELECT coalesce(nullif(country,''),'') AS c, count(DISTINCT day || visitor) AS v FROM page_view WHERE day >= ? AND signed_in=0 GROUP BY 1 ORDER BY v DESC").all(from);
   const cs = people.reduce((a, u) => { const c = u.signup_ip ? country(String(u.signup_ip).replace(/\/\d+$/, '')) : ''; a[c] = (a[c] || 0) + 1; return a; }, {});
   const cmap = {};
   for (const r of cv) (cmap[r.c] ||= { v: 0, s: 0 }).v += r.v;
   for (const [c, k] of Object.entries(cs)) (cmap[c] ||= { v: 0, s: 0 }).s += k;
-  const named = Object.entries(cmap).filter(([c]) => c).sort((a, b) => b[1].v - a[1].v || b[1].s - a[1].s), topC = named.slice(0, 5), otherC = named.slice(5);
-  const cRows = [...topC.map(([c, r]) => [esc(countryName(c)), r.v, r.s]),
-    ...(otherC.length ? [[`${plural(otherC.length, 'other country', 'other countries')} <span class="muted">(${esc(otherC.map(([c]) => countryName(c)).join(', '))})</span>`, otherC.reduce((a, [, r]) => a + r.v, 0), otherC.reduce((a, [, r]) => a + r.s, 0)]] : []),
-    ...(cmap[''] ? [['Not known', cmap[''].v, cmap[''].s]] : [])];
+  const named = Object.entries(cmap).filter(([c]) => c).sort((a, b) => b[1].v - a[1].v || b[1].s - a[1].s), topC = named.slice(0, 6), otherC = named.slice(6);
+  const cRows = [...topC.map(([c, r]) => ({ label: esc(countryName(c)), ico: `<span class="g3-flag">${flag(c)}</span>`, n: [r.v, zero(r.s)] })),
+    ...(otherC.length ? [{ label: `${n(otherC.length)} more`, sub: esc(otherC.map(([c]) => countryName(c)).join(', ')), ico: '<span class="g3-flag">🌐</span>', n: [otherC.reduce((a, [, r]) => a + r.v, 0), zero(otherC.reduce((a, [, r]) => a + r.s, 0))] }] : []),
+    ...(cmap[''] ? [{ label: 'Not known', ico: glyph('info'), n: [cmap[''].v, zero(cmap[''].s)] }] : [])];
   const bestC = Object.entries(cs).filter(([c]) => c).sort((a, b) => b[1] - a[1])[0];
-  const devices = db.prepare("SELECT device AS d, count(DISTINCT day || visitor) AS v FROM page_view WHERE day >= ? GROUP BY 1 ORDER BY v DESC").all(from);
-  const phone = devices.find(r => r.d === 'phone')?.v || 0, allDev = devices.reduce((a, r) => a + r.v, 0);
+  const countries = card('Countries', icon('globe'), `${cRows.length ? rowBars(['Country', 'Visits', 'Sign-ups'], cRows) : `<p class="g3-none pad">No visits this ${word}.</p>`}
+`, { help: `${bestC ? `Most sign-ups: ${countryName(bestC[0])} (${n(bestC[1])} of ${n(people.length)}).` : 'No sign-up with a known country yet.'} Sign-ups are placed by the address they signed up from.` });
 
-  // Emails and what came of them: last 14 days, by day and kind; came back = used it within 2 days of getting it
+  // Devices: phone or computer (ours), browsers (PostHog)
+  const devices = db.prepare("SELECT device AS d, count(DISTINCT day || visitor) AS v FROM page_view WHERE day >= ? AND signed_in=0 GROUP BY 1 ORDER BY v DESC").all(from);
+  const phone = devices.find(r => r.d === 'phone')?.v || 0, allDev = devices.reduce((a, r) => a + r.v, 0), comp = allDev - phone;
+  const phoneIcon = '<span class="g3-glyph"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg></span>';
+  const pct = v => Math.round((100 * v) / Math.max(1, allDev));
+  const browsers = phHas(ph, 'browsers') ? (ph.browsers.length ? rowBars(['Browser', 'Visits', ''], ph.browsers.map(b => ({ label: esc(b.name), n: [b.c, ''] }))) : `<p class="g3-none pad">No visits in PostHog this ${word}.</p>`) : ph.off || ph.error ? phOff(ph) : `<p class="g3-off">${phMissing}</p>`;
+  const devCard = card('Devices', icon('monitor'), `${allDev ? `<div class="g3-split">${comp ? `<span style="flex:${comp}"><b>${pct(comp)}%</b> computer</span>` : ''}${phone ? `<span style="flex:${phone}"><b>${pct(phone)}%</b>${comp ? '' : ' phone'}</span>` : ''}</div>` : ''}
+${devices.length ? rowBars(['Device', 'Visits', ''], devices.map(r => ({ label: esc((r.d || 'not known').replace(/^./, c => c.toUpperCase())), ico: r.d === 'phone' ? phoneIcon : glyph('monitor'), n: [r.v, ''] }))) : `<p class="g3-none pad">No visits this ${word}.</p>`}
+<div class="g3-sep">Browser ${PH_TAG}</div>${browsers}
+`, { help: `${allDev ? `${n(phone)} of ${plural(allDev, 'visit')} from phones. ` : ''}Browsers come from PostHog. Which device people sign up on is not recorded yet.` });
+
+  // Emails and what came of them: last 14 days, by day and kind
   const sent = db.prepare(`SELECT m.user_id, m.kind, m.sent_at, u.email FROM (SELECT user_id, kind, sent_at FROM mail_log WHERE sent_at >= date('now','-13 days')
       UNION ALL SELECT user_id, 'monday', sent_at FROM digest_log WHERE sent_at >= date('now','-13 days')) m JOIN user u ON u.id=m.user_id WHERE m.kind NOT IN ('talk','admin') ORDER BY m.sent_at DESC`).all();
-  // Came back: used it from an hour after the email (not the visit that was going on) to 2 days after.
+  // Came back: did something between an hour and 2 days after the email went out, or was seen on one of the two days after it
+  // (seen_day, kept since 23 Nov 2026; before, only the latest time someone was seen was known, so anyone who had come again
+  // since read as not having come back).
   const cameBack = db.prepare(`SELECT 1 FROM usage x WHERE x.user_id=? AND x.at > datetime(?, '+1 hour') AND x.at <= datetime(?, '+2 days') AND x.kind NOT IN ('drugs_alert','drugs_stopped')
+      UNION SELECT 1 FROM seen_day s WHERE s.user_id=? AND s.day > date(?) AND s.day <= date(?, '+2 days')
       UNION SELECT 1 FROM user u WHERE u.id=? AND u.last_seen > datetime(?, '+1 hour') AND u.last_seen <= datetime(?, '+2 days') LIMIT 1`).pluck();
   const groups = {};
   for (const m of sent) ((groups[day(m.sent_at)] ||= {})[m.kind] ||= []).push(m);
-  const emailRows = Object.entries(groups).sort((a, b) => b[0].localeCompare(a[0])).flatMap(([d, kinds]) => Object.entries(kinds).map(([k, list], i) => {
-    const back = list.filter(m => cameBack.get(m.user_id, m.sent_at, m.sent_at, m.user_id, m.sent_at, m.sent_at));
+  const mails = Object.entries(groups).sort((a, b) => b[0].localeCompare(a[0])).flatMap(([d, kinds]) => Object.entries(kinds).map(([k, list]) => {
+    const back = list.filter(m => cameBack.get(m.user_id, m.sent_at, m.sent_at, m.user_id, m.sent_at, m.sent_at, m.user_id, m.sent_at, m.sent_at));
     const early = hoursSince(list[list.length - 1].sent_at) < 48;
-    const result = back.length ? `${n(back.length)} of ${n(list.length)}: ${back.slice(0, 3).map(m => `<a class="who" href="${link(token, '/people/' + m.user_id)}">${esc(m.email)}</a>`).join(', ')}${back.length > 3 ? ', …' : ''}`
-      : early ? '<span class="muted">too early to tell</span>' : `0 of ${n(list.length)}`;
-    return `<tr${i ? '' : ' class="grp"'}><td>${i ? '' : `<span class="nw">${esc(shortDay(d))}</span>`}</td><td>${esc(MAIL[k] || k)} <small>${esc(MAIL_TO[k] || '')}</small></td><td class="nw" data-l="Sent to">${plural(list.length, 'person', 'people')}</td><td data-l="Came back within 2 days">${result}</td></tr>`;
+    const result = back.length ? `<span class="g3-ok">${n(back.length)} of ${n(list.length)} came back</span> ${back.slice(0, 3).map(m => `<a class="who" href="${link(token, '/people/' + m.user_id)}">${esc(m.email)}</a>`).join(', ')}${back.length > 3 ? ', …' : ''}`
+      : early ? '<span class="g3-z">too early to tell</span>' : `<span class="g3-z">nobody came back (0 of ${n(list.length)})</span>`;
+    return `<li><span class="g3-md">${esc(shortDay(d))}</span><span class="g3-mk">${esc(MAIL[k] || k)}<small>${esc(MAIL_TO[k] || '')}</small></span><span class="g3-mn">${n(list.length)} sent</span><span class="g3-mb">${result}</span></li>`;
   }));
   const off = db.prepare('SELECT sum(coalesce(digest_off,0)) AS monday, sum(coalesce(news_off,0)) AS news, count(*) AS all_ FROM user').get();
-  const emailBox = emailRows.length ? `<div class="tw"><table class="emails"><tr><th>Day</th><th>Email</th><th>Sent to</th><th>Came back within 2 days</th></tr>${emailRows.join('')}</table></div>` : nothing('No emails sent in the last 14 days.');
+  const emails = card('Emails and what came of them', icon('chat'), `${mails.length ? `<ul class="g3-mail">${mails.join('')}</ul>` : '<p class="g3-none pad">No emails sent in the last 14 days.</p>'}
+`, { right: '<span class="g3-rt">Last 14 days</span>',
+    help: `Came back: on ${BRAND} again (the website or their AI app) within 2 days of the email, from an hour after it went out. ${off.monday || off.news ? `Turned off: Monday email ${n(off.monday)}, big news ${n(off.news)}, of ${plural(off.all_, 'account')}.` : `Nobody has turned emails off (of ${plural(off.all_, 'account')}).`}` });
 
-  // Gone quiet: used it, then not seen for 14 days or more (up to 90)
-  const quiet = db.prepare(`${PERSON_SQL} WHERE u.last_seen < datetime('now','-14 days') AND u.last_seen >= datetime('now','-90 days') ORDER BY u.last_seen DESC LIMIT 30`).all().filter(u => notAdmin(u) && stepsOf(u)[0]);
-  const quietRows = quiet.map(u => `<div><dt><a class="who" href="${link(token, '/people/' + u.id)}">${esc(u.email)}</a></dt><dd>${esc(personLine(db, u))} Last seen ${esc(dShort(u.last_seen))} (${esc(ago(u.last_seen))}).</dd><span class="ra"><a class="btn sm" href="mailto:${esc(u.email)}?subject=${encodeURIComponent(BRAND)}">Write</a></span></div>`);
-
-  const span2 = `${dShort(from)} to ${dShort(t)}`;
-  const body = `${head('Growth', `Is it working, and where do people stop? This ${word} (${esc(span2)}) next to the ${word} before.`)}
-<nav class="days" aria-label="Time"><a href="${link(token, '/growth')}"${days === 7 ? ' aria-current="page"' : ''}>This week</a><a href="${link(token, '/growth', { days: 30 })}"${days === 30 ? ' aria-current="page"' : ''}>This month</a></nav>
-${strip}
-${reading}
+  const body = `<div class="g3-top">${head('Growth', `${esc(dShort(from))} to ${esc(dShort(t))}, next to the ${word} before`)}
+<nav class="days" aria-label="Time"><a href="${link(token, '/growth')}"${days === 7 ? ' aria-current="page"' : ''}>This week</a><a href="${link(token, '/growth', { days: 30 })}"${days === 30 ? ' aria-current="page"' : ''}>This month</a></nav></div>
+${hero}
+${act}
+${trend}
 ${newBox}
-${box('Visits each day', 'calendar', chart, { more: '<span class="more">Last 14 days</span>' })}
-${box('Where they came from', 'arrowUpRight', `${sourceTable}<p class="boxnote under">Press a row to see who came from there. Left out: accounts.google.com and our own pages. Those are people signing in, not finding us. A link with <code>?via=</code> on the end (openlandscape.app/?via=li-dm) shows as its own row, Link tagged li-dm: use one per place you post.</p>`)}
-${box('Where they landed', 'landscape', `${landTable}${landNote ? `<p class="boxnote under">${landNote}</p>` : ''}`)}
-<div class="duo">
-${box('Where visitors are', 'landscape', `${table(['Country', 'Visits', 'Signed up'], cRows, `No visits this ${word}.`)}<p class="boxnote under">${bestC ? `Most sign-ups: ${esc(countryName(bestC[0]))} (${n(bestC[1])} of ${n(people.length)}).` : 'No sign-up with a known country yet.'} Sign-ups are placed by the address they signed up from.</p>`)}
-${box('Phone or computer', 'monitor', `${table(['Device', 'Visits'], devices.map(r => [esc((r.d || 'not known').replace(/^./, c => c.toUpperCase())), r.v]), `No visits this ${word}.`)}<p class="boxnote under">${allDev ? `<b>${n(phone)} of ${n(allDev)} visits from phones.</b> ` : ''}Which device people sign up on is not recorded yet.</p>`)}
+<div class="g3-grid">
+${sources}
+${googleSearch(db, days, word)}
+${pages}
+${siteCard}
+${heat}
+${countries}
+${devCard}
 </div>
-${box('Emails and what came of them', 'chat', `${emailBox}<p class="boxnote under">${off.monday || off.news ? `Turned off: Monday email ${n(off.monday)}, big news ${n(off.news)}, of ${plural(off.all_, 'account')}.` : `Nobody has turned emails off (of ${plural(off.all_, 'account')}).`} Came back: used ${BRAND} again between an hour and 2 days after getting it.</p>`, { more: '<span class="more">Last 14 days</span>' })}
-${box('Gone quiet', 'user', `<p class="boxnote">Had used it, then not seen for 14 days or more. People to write to.</p>${quietRows.length ? `<dl class="rows quiet">${quietRows.join('')}</dl>` : nothing('Nobody has gone quiet.')}`, { count: quiet.length })}`;
-  return shell(db, 'Growth', '/growth', body, token);
+${emails}`;
+  return shell(db, 'Growth', '/growth', body, token, 'g3');
 }
 
 // ---------- Interest: what do people come looking for, and what are we missing? (replaces Usage) ----------
@@ -727,10 +946,10 @@ function drillBars(token, list, empty) {
 }
 const timesLast = (c, last) => `${c === 1 ? 'once' : `${n(c)} times`}, last ${shortDay(last).replace('Today', 'today')}`;
 function interest(db, { token, query }) {
-  const days = +query.days === 30 ? 30 : 7, word = days === 7 ? 'week' : 'month', since = `-${days} days`;
+  const days = +query.days === 30 ? 30 : 7, word = days === 7 ? 'week' : 'month', from = addDays(isoDay(), -(days - 1));   // the same UTC days as Growth
   const admins = adminSet();
-  const rows = db.prepare(`SELECT x.kind, x.detail, x.at, u.id, u.email, u.plan, u.solo_until, u.founding FROM usage x JOIN user u ON u.id=x.user_id
-    WHERE x.at >= datetime('now', ?) AND coalesce(u.test,0)=0 ORDER BY x.at`).all(since).filter(r => !admins.has(String(r.email).toLowerCase()));
+  const rows = db.prepare(`SELECT x.kind, x.detail, x.intent, x.at, u.id, u.email, u.plan, u.solo_until, u.founding FROM usage x JOIN user u ON u.id=x.user_id
+    WHERE date(x.at) >= ? AND coalesce(u.test,0)=0 ORDER BY x.at`).all(from).filter(r => !admins.has(String(r.email).toLowerCase()));
   const plan = r => planWords(r);
   // rows of one kind grouped by a key: { key: { label, count, people: { id: { email, plan, c, last } } } }
   const group = (list, keyOf, labelOf = keyOf) => {
@@ -753,14 +972,19 @@ function interest(db, { token, query }) {
 
   // Most active people
   const byPerson = {};
-  for (const r of rows) (byPerson[r.id] ||= { ...r, acts: [] }).acts.push(r);
+  for (const r of rows) (byPerson[r.id] ||= { ...r, acts: [], seen: 0 }).acts.push(r);
+  // Different drugs each account saw for the first time in these days, in lists, pages, landscapes, downloads and AI answers
+  // (drug_seen). Someone who only reads disease, company, target or drug pages has nothing else recorded.
+  const seenRows = db.prepare(`SELECT u.id, u.email, u.plan, u.solo_until, u.founding, u.test, count(*) AS seen FROM drug_seen s JOIN user u ON u.id=s.user_id WHERE s.first_day >= ? GROUP BY u.id`).all(from).filter(notAdmin);
+  for (const r of seenRows) (byPerson[r.id] ||= { ...r, acts: [] }).seen = r.seen;
   const active = Object.values(byPerson).map(p => {
     const k = kind => p.acts.filter(a => a.kind === kind);
     const ai = k('mcp').filter(a => !/^(whoami|show)\b/.test(a.detail || '')), lands = [...new Set([...k('landscape').map(a => cap1(a.detail)), ...ai.filter(a => /^landscape /.test(a.detail)).map(a => cap1(aiArgs(a.detail).area || aiArgs(a.detail).query))].filter(Boolean))];
     const parts = [ai.length ? plural(ai.length, 'AI question') : '', k('search').length ? plural(k('search').length, 'search', 'searches') : '',
       lands.length ? `${plural(lands.length, 'landscape')}: ${lands.slice(0, 3).join(', ')}${lands.length > 3 ? ', …' : ''}` : '', k('csv').length ? `downloaded ${plural(k('csv').length, 'CSV')}` : '',
-      k('follow').length ? `followed ${plural(k('follow').length, 'thing')}` : '', k('checkout').length ? 'opened checkout' : ''].filter(Boolean);
-    return { p, score: ai.length + k('search').length + k('landscape').length + k('csv').length * 3 + k('follow').length * 2, parts };
+      k('follow').length ? `followed ${plural(k('follow').length, 'thing')}` : '', k('checkout').length ? 'opened checkout' : '',
+      k('page').length ? `read ${plural(k('page').length, 'page')}` : '', p.seen ? `saw ${plural(p.seen, 'new drug')} in lists and pages${k('drugs_stopped').length ? ', stopped by the allowance' : ''}` : ''].filter(Boolean);
+    return { p, score: ai.length + k('search').length + k('landscape').length + k('csv').length * 3 + k('follow').length * 2 + k('page').length + p.seen / 20, parts };
   }).filter(a => a.parts.length).sort((a, b) => b.score - a.score).slice(0, 10);
   const activeTable = active.length ? `<div class="tw"><table class="cards"><tr><th>Who</th><th>What they did this ${word}</th><th>Plan</th></tr>${active.map(({ p, parts }) => `<tr><td><a class="who" href="${link(token, '/people/' + p.id)}">${esc(p.email)}</a></td><td>${esc(cap1(parts.join(', ')))}</td><td><span class="muted nw">${esc(planWords(p))}</span></td></tr>`).join('')}</table></div>` : nothing(`Nobody signed in did anything this ${word}.`);
 
@@ -770,17 +994,24 @@ function interest(db, { token, query }) {
   // Drugs looked at on purpose: a drug page opened by someone signed in (counted without names), or an AI app looking one up
   const drugName = {}, nameOf = q => (drugName[q] ??= (() => { try { const d = drug(q); return d ? `${d.name}${d.company ? ' · ' + d.company : ''}` : q; } catch { return q; } })());
   const aiDrugs = group(rows.filter(r => r.kind === 'mcp' && /^drug /.test(r.detail || '')), r => nameOf(String(aiArgs(r.detail).name || '').trim()), r => nameOf(String(aiArgs(r.detail).name || '').trim()));
-  const pageDrugs = db.prepare("SELECT path, count(DISTINCT day || visitor) AS c FROM page_view WHERE signed_in=1 AND path LIKE '/drugs/%' AND day >= date('now', ?) GROUP BY path").all(`-${days - 1} days`);
+  const pageDrugs = db.prepare("SELECT path, count(DISTINCT day || visitor) AS c FROM page_view WHERE signed_in=1 AND path LIKE '/drugs/%' AND day >= ? GROUP BY path").all(from);
   const drugs = {};
   for (const d of aiDrugs) drugs[d.label] = { label: d.label, ai: d.count, pages: 0, who: d.who };
   for (const p of pageDrugs) { const l = nameOf(decodeURIComponent(p.path.slice(7))); (drugs[l] ||= { label: l, ai: 0, pages: 0, who: [] }).pages += p.c; }
   const drugList = Object.values(drugs).sort((a, b) => b.ai + b.pages - (a.ai + a.pages)).slice(0, 15);
+  // Disease, company, target and landscape pages opened signed in (usage 'page'), by person
+  const pagesRead = group(rows.filter(r => r.kind === 'page' && !/^\/drugs\//.test(r.detail || '')), r => r.detail, r => pageLabel(db, r.detail)).slice(0, 15);
   // Searches that found something
   const searches = group(rows.filter(r => r.kind === 'search'), r => String(r.detail || '').trim().toLowerCase(), r => String(r.detail || '').trim()).slice(0, 15);
   // What AI apps asked, in words
   const asked = group(rows.filter(r => r.kind === 'mcp'), r => AI_ASKED[String(r.detail || '').split(' ')[0]] || '', r => AI_ASKED[String(r.detail || '').split(' ')[0]]);
   const apps = Object.entries(db.prepare('SELECT c.info, count(DISTINCT t.user_id) AS people FROM oauth_token t LEFT JOIN oauth_client c ON c.client_id=t.client_id GROUP BY t.client_id').all()
     .reduce((a, r) => { const k = clientName(r.info); a[k] = (a[k] || 0) + r.people; return a; }, {})).sort((a, b) => b[1] - a[1]);
+  // Why they asked: what the AI app said the person wanted, newest first (user_intent; not sent by ChatGPT yet).
+  const intents = rows.filter(r => r.kind === 'mcp' && r.intent).reverse();
+  const intentTable = table(['Why they asked', 'Looked up', 'Who', 'When'], intents.slice(0, 30).map(r => [esc(r.intent), esc(AI_ASKED[String(r.detail || '').split(' ')[0]] || String(r.detail || '').split(' ')[0]),
+    `<a class="who" href="${link(token, '/people/' + r.id)}">${esc(r.email)}</a>`, `<span class="muted nw">${esc(shortDay(r.at))}</span>`]), `No AI app said why this ${word}.`);
+  const listNote = `Drug pages count visits by signed-in people, without names. An AI app looking a drug up is counted by person. Drugs shown inside a list (a disease, company or target page, a landscape) are not here: ${seenRows.length ? `${plural(seenRows.reduce((x, r) => x + r.seen, 0), 'drug')} were shown that way to ${plural(seenRows.length, 'person', 'people')} this ${word}, named under Most active people` : `none were shown that way this ${word}`}.`;
   const whoLines = (list, what) => list.who.map(p => ({ id: p.id, email: p.email, plan: p.plan, what: what(p) }));
 
   const body = `${head('Interest', `What people come looking for, and what we do not have yet. Signed-in people, this ${word}.`)}
@@ -789,12 +1020,14 @@ ${box('Searched and found nothing', 'search', `<p class="boxnote">The to-do list
 ${box('Most active people', 'user', activeTable, { more: `<span class="more">This ${word}</span>` })}
 <div class="duo">
 ${box('Landscapes opened', 'landscape', drillBars(token, lands.map(l => [l.label, l.who.length, ppl(l.who.length), whoLines(l, p => `opened ${timesLast(p.c, p.last)}`)]), `No landscape opened this ${word}.`))}
-${box('Drugs looked at', 'pill', drillBars(token, drugList.map(d => [d.label, d.ai + d.pages, [d.pages ? plural(d.pages, 'page') : '', d.ai ? `${n(d.ai)} AI` : ''].filter(Boolean).join(', '), d.who.map(p => ({ id: p.id, email: p.email, plan: p.plan, what: `asked about it in an AI app, ${timesLast(p.c, p.last)}` }))]), `No drug looked at this ${word}.`) + '<p class="boxnote under">Drug pages count visits by signed-in people, without names. An AI app looking a drug up is counted by person.</p>', { cls: 'vwide' })}
+${box('Drugs looked at', 'pill', drillBars(token, drugList.map(d => [d.label, d.ai + d.pages, [d.pages ? plural(d.pages, 'page') : '', d.ai ? `${n(d.ai)} AI` : ''].filter(Boolean).join(', '), d.who.map(p => ({ id: p.id, email: p.email, plan: p.plan, what: `asked about it in an AI app, ${timesLast(p.c, p.last)}` }))]), `No drug looked at this ${word}.`) + `<p class="boxnote under">${listNote}</p>`, { cls: 'vwide' })}
 </div>
+${box('Pages opened', 'landscape', drillBars(token, pagesRead.map(l => [l.label, l.who.length, ppl(l.who.length), whoLines(l, p => `opened ${timesLast(p.c, p.last)}`)]), `No disease, company, target or landscape page opened signed in this ${word}.`) + '<p class="boxnote under">Disease, company, target and landscape pages opened by people signed in, counted once a day per person. Kept since 23 Nov 2026.</p>')}
 <div class="duo">
 ${box('Searches that found something', 'search', drillBars(token, searches.map(s => [s.label, s.who.length, ppl(s.who.length), whoLines(s, p => `searched it ${timesLast(p.c, p.last)}`)]), `No searches this ${word}.`))}
 ${box('What AI apps asked', 'plug', `<p class="boxnote">Connected: ${apps.length ? esc(apps.map(([k, c]) => `${k} ${plural(c, 'person', 'people')}`).join(', ')) : 'no AI app yet'}.</p>${drillBars(token, asked.map(a => [a.label, a.count, a.count === 1 ? 'time' : 'times', whoLines(a, p => timesLast(p.c, p.last))]), `No AI questions this ${word}.`)}`)}
-</div>`;
+</div>
+${box('Why they asked', 'chat', `${intentTable}<p class="boxnote under">In the AI app's own words, sent with each lookup. Claude, Copilot and other apps send it; ChatGPT does not yet, while its app is in review.</p>`, { count: intents.length })}`;
   return shell(db, 'Interest', '/interest', body, token);
 }
 
@@ -804,7 +1037,9 @@ const at = s => `${dayWords(s)} at ${String(s).slice(11, 16)}`;                 
 // What each email is, in words (Health, Growth).
 const MAIL_WHAT = { hello: 'a short note a few minutes after someone signs up', welcome: 'sent once to each account, after their first landscape',
   monday: 'what changed in the landscapes they follow (Solo)', news: 'a major change, to Free accounts', upgrade: 'after someone pays for Solo',
-  talk: 'a Talk to us message, to us', admin: 'a note to us' };
+  talk: 'a Talk to us message, to us', admin: 'a note to us',
+  checkin_used: 'from Lush, a day after sign-up: did it find what you needed?', checkin_quiet: 'from Lush, 3 days after a sign-up that did nothing: did it work?',
+  checkin_limit: 'from Lush, after the free limit: Solo free for 14 days and a call' };
 // Each source the hourly job checks: the meta key of its last check, its words, the step that updates it, and how old it may get
 // in hours. ClinicalTrials.gov and SEC are checked every hour; FDA, EMA and CTIS once a day (deploy/hourly.sh), so they get a day and some.
 const CURRENT = [['ctgov_checked_at', 'ClinicalTrials.gov', 'fetch', 3], ['decisions_checked_fda', 'FDA decisions', 'fda', 30], ['decisions_checked_fda_crl', 'FDA rejection letters', 'fda', 30],
@@ -858,10 +1093,13 @@ function healthChecks(db) {
   out.push(!disk ? { key: 'disk', k: 'Disk', state: 'neutral', status: 'Not known', detail: 'This computer does not say how much room is left.', fix: '#disk' }
     : disk.free < 2e9 ? { key: 'disk', k: 'Disk', state: 'bad', status: 'Almost full', detail: `${size(disk.free)} free of ${size(disk.total)}. The database is ${size(dbSize)}. Under 2 GB, updates and backups can fail.`, fix: '#disk', todo: 'Ask Claude to clear old files on the server this week.' }
       : { key: 'disk', k: 'Disk', state: 'ok', status: 'Plenty of room', detail: `${size(disk.free)} free of ${size(disk.total)}. The database is ${size(dbSize)}.`, fix: '#disk' });
-  const newest = backups[0]?.[2];
-  out.push(!newest ? { key: 'backups', k: 'Backups', state: 'bad', status: 'None found', detail: 'No backup next to the database. The hourly job makes one a day.', fix: '#disk', todo: 'Ask Claude to check the hourly job. Hetzner\'s own daily backups of the whole server still run.' }
-    : hoursSince(newest) > 36 ? { key: 'backups', k: 'Backups', state: 'bad', status: `Newest ${ageWords(newest)} old`, detail: `Newest ${at(newest)}. The hourly job should make one a day.`, fix: '#disk', todo: 'Ask Claude to check the hourly job. Hetzner\'s own daily backups of the whole server still run.' }
-      : { key: 'backups', k: 'Backups', state: 'ok', status: 'Up to date', detail: `Newest ${at(newest)}. ${n(backups.length)} kept.`, fix: '#disk' });
+  // The hourly job backs up just before each ClinicalTrials.gov reload, so none on weekends or US holidays.
+  // Late = a reload finished more than an hour after the newest backup (it ran without one).
+  const newest = backups[0]?.[2], loaded = meta.trials_loaded_at;
+  const missed = newest && (loaded ? hoursSince(newest) - hoursSince(loaded) > 1 : hoursSince(newest) > 36);
+  out.push(!newest ? { key: 'backups', k: 'Backups', state: 'bad', status: 'None found', detail: 'No backup next to the database. The hourly job makes one before each ClinicalTrials.gov reload.', fix: '#disk', todo: 'Ask Claude to check the hourly job. Hetzner\'s own daily backups of the whole server still run.' }
+    : missed ? { key: 'backups', k: 'Backups', state: 'bad', status: 'Last reload had none', detail: loaded ? `Newest ${at(newest)}, but ClinicalTrials.gov was reloaded ${agoM(loaded)} without one.` : `Newest ${at(newest)}, and no reload is recorded.`, fix: '#disk', todo: 'Ask Claude to check the hourly job. Hetzner\'s own daily backups of the whole server still run.' }
+      : { key: 'backups', k: 'Backups', state: 'ok', status: 'Up to date', detail: `Newest ${at(newest)}, made before the last ClinicalTrials.gov reload. One is made before each reload, so none on weekends or US holidays. ${n(backups.length)} kept.`, fix: '#disk' });
   const bots = db.prepare("SELECT count(DISTINCT ip) FROM visitor_day WHERE day >= date('now','-6 days') AND stopped > 0").pluck().get();
   out.push({ key: 'bots', k: 'Bots and scrapers', state: 'neutral', status: bots ? `${plural(bots, 'computer')} stopped` : 'None stopped',
     detail: bots ? 'Stopped by the page limit this week. Nothing to do.' : 'No computer hit the page limit this week.', fix: '#bots' });

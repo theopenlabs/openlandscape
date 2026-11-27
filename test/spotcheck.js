@@ -1,6 +1,6 @@
 // Checks the five tools against the hand-built obesity ground truth (bakeoff/C_ground_truth.md, 6 Nov 2026).
 // Run: npm run check   (set TODAY=2026-11-06 to reproduce the original numbers)
-import { landscape, search, trials, catalysts, whoRunsTrials, storedTargets } from '../src/query.js';
+import { landscape, search, trials, catalysts, whoRunsTrials, storedTargets, today } from '../src/query.js';
 import { norm, getDb } from '../src/db.js';
 import { HAS_CHECKED_DATA, skip } from './private.js';
 
@@ -95,7 +95,8 @@ for (const [a, d] of [['AK112', 'ivonescimab'], ['SMT112', 'ivonescimab'], ['BNT
 }
 const ivo = PV.programs.find(p => p.drug === 'ivonescimab');
 ok(ivo && ivo.company.includes('Akeso') && ivo.company.includes('Summit') && ivo.phase.label === 'Approved (China)', `ivonescimab: ${ivo?.company}, ${ivo?.phase.label}`);
-ok(ivo?.next_catalyst?.date === '2026-11-14' && ivo.next_catalyst.url, `ivonescimab next catalyst: ${ivo?.next_catalyst?.label} ${ivo?.next_catalyst?.what}`);
+// Its next date moves as dates pass (14 Nov 2026 when this was written): any date not yet past, with its source.
+ok(ivo?.next_catalyst && String(ivo.next_catalyst.date).padEnd(10, '-31') >= today() && ivo.next_catalyst.url, `ivonescimab next catalyst: ${ivo?.next_catalyst?.label} ${ivo?.next_catalyst?.what}`);
 ok(PV.programs.find(p => p.drug === 'JS207')?.trials.active > 0, 'JS207 has active trials (Junshi registers as sponsor type "Other"; loaded by curated.js)');
 ok(!PV.programs.some(p => /hs-?20117|bispecific antibody$|vegf antibody$/i.test(p.drug)), 'HS-20117 (EGFR x MET) and unnamed partner antibodies are not in the area');
 ok(PV.programs.every(p => p.phase.source && p.lead_trial.url && (!p.next_catalyst || p.next_catalyst.url)), 'PD-1/VEGF: every row has a phase source, lead trial and catalyst link');
@@ -133,6 +134,7 @@ ok(empa && empa.phase.label === 'Phase 3' && empa.phase.other_use?.label === 'FD
 // ---------- plain-English context (src/explain.js) ----------
 const { stemOf } = await import('../src/explain.js');
 const { drug } = await import('../src/query.js');
+const { wordingSlug } = await import('../src/diseasemap.js');
 ok(HF.programs.every(p => p.tested_for.length && p.explain), 'heart failure: every row says what it is tested for and carries an explanation (or none)');
 ok(empa?.explain.source === 'fda' && /kidneys/.test(empa.explain.plain), `empagliflozin explained from its FDA class: ${empa?.explain.term}`);
 const mari = HF.programs.find(p => p.drug === 'maridebart cafraglutide');
@@ -141,6 +143,13 @@ ok(stemOf('Finerenone')?.stem === 'renone' && stemOf('Ziltivekimab')?.stem === '
 ok(!stemOf('Baxdrostat and dapagliflozin') && !stemOf('HRS-1893') && !stemOf('Supplement'), 'no stem for combinations, codes or ordinary words');
 const crd = drug('auto:crd4730|cardurionpharmaceuticalsinc');
 ok(!crd || (crd.summary?.url && crd.tested_for.length), `drug page: sponsor's summary quoted with its trial link (${crd?.summary?.nct || 'drug not in this load'})`);
+// A drug's own "next" date and "tested for" (21 Nov 2026): the next date follows the landscape row's rule (a Phase 1 side
+// trial does not lead while a later-stage trial is running), and wordings that open the same disease page are listed once.
+{ const vk = drug('vk2735'), row = landscape({ area: 'obesity', phase_min: 1, limit: 1e6 }).programs.find(p => p.id === 'vk2735');
+  ok(!vk || !row || (vk.next_catalyst?.date === row.next_catalyst?.date && !/Phase 1$/.test(vk.next_catalyst?.what || '')), `VK2735: the drug's next date is its landscape row's (${vk?.next_catalyst?.label || 'drug not in this load'})`);
+  const wve = drug('wve-007'), wrow = landscape({ area: 'obesity', phase_min: 1, limit: 1e6 }).programs.find(p => p.id === 'wve-007');
+  ok(!wve || !wrow || wve.stage.label === wrow.phase.label, `WVE-007: the drug's stage reads as its landscape row's (${wve?.stage.label || 'drug not in this load'})`);
+  ok(!vk || new Set(vk.tested_for.map(c => wordingSlug(c.name) || c.name)).size === vk.tested_for.length, `VK2735: each disease page listed once in "tested for" (${vk?.tested_for.map(c => c.name).join(', ')})`); }
 
 // ---------- type searches find automatic drugs by their class (src/explain.js CLASSES), 7 Nov 2026 ----------
 // Before: "glp-1" found 31 drugs, none automatic; "sglt2" 5 (3 of them GLP-1 drugs from a trial title); "statins" 2, neither a statin.

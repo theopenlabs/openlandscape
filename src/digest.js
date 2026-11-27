@@ -20,6 +20,8 @@ import { unsubscribePage } from './pages/public.js';
 import { esc } from '../web/table.js';
 import * as M from './mailhtml.js';
 import { STARTER } from './pages/start.js';
+import { TRY_ASK } from './pages/connect.js';
+import { runCheckins } from './checkins.js';
 
 const { PUBLIC, BRAND } = M;
 const DASH = process.env.DASHBOARD_URL || PUBLIC + '/app';
@@ -308,7 +310,28 @@ export async function runDigest({ preview = false, html = null, source } = {}) {
 // Before it, someone who never picked a landscape (an AI app's sign-up, "Skip for now") got no email at all. It says what the
 // free account includes and offers onboarding's four examples with their real counts; the landscape email above follows
 // when they keep one. Signed like the big-news email: no signature.
+// Someone who joined from an AI app (came_from 'ai:Claude') is already connected: their hello says so and gives the first
+// questions to ask there, not the website's landscape picker (26 Nov 2026: 2 of 3 who joined in Claude never asked anything).
+function buildHelloAi(user, app) {
+  const now = Q.today(), claude = /^claude$/i.test(app);
+  const ask = q => (claude ? `https://claude.ai/new?q=${encodeURIComponent(q)}` : '');
+  const subject = `You're connected: ${BRAND} in ${app}`;
+  const sub = `Open a new chat in ${app} and ask about any drug, disease, target or company. ${M.capFirst(app)} answers from ${BRAND}: every drug in active trials, who makes it, how far along it is and its next date, with links to the sources.`;
+  const list = `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;width:100%;margin:12px 0 0">${TRY_ASK.map((q, i) =>
+    `<tr><td class="e-line" style="padding:12px 0;border-top:1px solid #E6E3DE${i === TRY_ASK.length - 1 ? ';border-bottom:1px solid #E6E3DE' : ''}">${ask(q) ? `<a class="e-ink" href="${esc(ask(q))}" style="color:#1C1A17;text-decoration:none;font-size:15px;line-height:22px">` : '<span style="font-size:15px;line-height:22px">'}<b style="font-weight:600">${esc(q)}</b>${ask(q) ? '</a>' : '</span>'}</td></tr>`).join('')}</table>`;
+  const tip = `If ${app} answers without ${BRAND}, check it is turned on in the chat's tools or connectors menu.`;
+  const unsub = unsubscribeUrl(user, 'all');
+  const body = M.logoRow(M.dayLine(now)) + M.h1(`You're connected in ${app}.`) + M.sub(sub)
+    + M.h2(`Try asking ${app}`, 36) + list
+    + (claude ? M.button('Open Claude', 'https://claude.ai/new', 32) : '')
+    + M.small(tip)
+    + M.footer('', unsub);
+  const text = [M.dayLine(now), '', `You're connected in ${app}.`, sub, '', `TRY ASKING ${app.toUpperCase()}`,
+    ...TRY_ASK.map(q => `${q}${ask(q) ? `\n        ${ask(q)}` : ''}`), '', tip, '', ...M.footerText('', unsub)].join('\n');
+  return { to: user.email, subject, html: M.page({ subject, preheader: sub, body }), text, unsubscribeUrl: unsub, ref: '' };
+}
 export function buildHello(user, { source = Q } = {}) {
+  if (/^ai:/.test(user.came_from || '')) return buildHelloAi(user, ['', 'app'].includes(user.came_from.slice(3)) ? 'your AI app' : user.came_from.slice(3));   // 'ai:app': an app that gave no name
   const now = Q.today();
   const ex = STARTER.map(([q, kind]) => ({ q, kind, n: source.landscape({ area: q, phase_min: 2, limit: 1 }).stats.programs, url: `${DASH}/welcome?q=${encodeURIComponent(q)}` }));
   const subject = `Welcome to ${BRAND}`;
@@ -377,10 +400,10 @@ export async function runNews({ preview = false, html = null, source } = {}) {
   return out;
 }
 
-// The hourly timer in server.js: welcome and big news whenever they are due; the Monday email on Mondays from 12:00 UTC.
+// The hourly timer in server.js: welcome, big news and the founder's check-ins (src/checkins.js) whenever they are due; the Monday email on Mondays from 12:00 UTC.
 // Hello goes out at sign-up (src/server.js); the timer only catches one that did not send.
 export async function runMail(now = new Date()) {
-  const out = { hello: await runHello(), welcome: await runWelcome(), news: await runNews() };
+  const out = { hello: await runHello(), welcome: await runWelcome(), news: await runNews(), checkins: await runCheckins() };
   if (now.getUTCDay() === 1 && now.getUTCHours() >= 12) out.monday = await runDigest();
   return out;
 }

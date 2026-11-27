@@ -9,7 +9,8 @@ import { getDb } from './db.js';
 import { sendAdminMail } from './mail.js';
 
 export const LABEL = { news: 'SEC filings', sec: 'SEC decisions', ema: 'EMA decisions', fda: 'FDA decisions', ctis: 'EU trials (CTIS)',
-  fetch: 'ClinicalTrials.gov download', load: 'ClinicalTrials.gov load', compare: 'Changes since the last load' };
+  fetch: 'ClinicalTrials.gov download', load: 'ClinicalTrials.gov load', compare: 'Changes since the last load',
+  gsc: 'Google Search Console' };
 const stamp = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 
 export function record(name, code, startedAt = stamp()) {
@@ -26,7 +27,7 @@ export async function alertJobs() {
     if (!r.ok && prev !== 0) {
       await sendAdminMail({ subject: `Data update failed: ${what}`,
         text: [`The hourly step "${what}" failed at ${r.finished_at} UTC (exit code ${r.code}).`, '',
-          'It tries again every hour. The details are in data/hourly.log on the server.',
+          `It tries again every hour. The details are in ${r.name === 'gsc' ? 'the website log (journalctl -u openpipeline)' : 'data/hourly.log'} on the server.`,
           'You get this email once when a step starts failing, and another when it works again.'].join('\n') });
       sent.push(`failed:${r.name}`);
     } else if (r.ok && prev === 0) {
